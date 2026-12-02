@@ -83,15 +83,57 @@ class SummaryTests(unittest.TestCase):
             self.assertIsNone(groups["shifted"]["mean_adaptive_error_w4"])
 
     def test_distribution_labels_use_calibration_only(self):
-        calibration = [{"rms": value, "peak_to_rms": value} for value in range(1, 11)]
-        evaluation = [{"rms": 9, "peak_to_rms": 9}, {"rms": 11, "peak_to_rms": 4},
-                      {"rms": 2, "peak_to_rms": 3}, {"rms": 5, "peak_to_rms": 5}]
+        calibration = [{"rms": value, "peak_to_rms": value, "row_rms_spread": value / 20} for value in range(1, 11)]
+        evaluation = [{"rms": 9, "peak_to_rms": 9, "row_rms_spread": .9},
+                      {"rms": 11, "peak_to_rms": 4, "row_rms_spread": .2},
+                      {"rms": 2, "peak_to_rms": 3, "row_rms_spread": .2},
+                      {"rms": 5, "peak_to_rms": 5, "row_rms_spread": .2},
+                      {"rms": 5, "peak_to_rms": 5, "row_rms_spread": .9},
+                      {"condition": "mixed-scale", "rms": 99, "peak_to_rms": 99, "row_rms_spread": .9}]
         splits = {"calibration": {"windows": calibration}, "evaluation": {"windows": evaluation}}
         cutoffs = label_distributions(splits)
-        self.assertEqual([window["distribution"] for window in evaluation],
-                         ["outlier-dominated", "high-scale", "low-scale", "typical"])
+        self.assertEqual([window.get("distribution") for window in evaluation],
+                         ["outlier-dominated", "high-scale", "low-scale", "typical", "mixed-scale", None])
         evaluation[0]["rms"] = 1e6
         self.assertEqual(label_distributions(splits), cutoffs)
+
+    def test_prompt_stress_compares_matched_windows_and_keeps_clean_strata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            csv_path = self.fixture(directory, samples=3, repeats=3)
+            manifest_path = directory / "benchmark_manifest.json"
+            manifest = json.loads(manifest_path.read_text())
+            manifest["activations"] = "external_float32_le"
+            manifest_path.write_text(json.dumps(manifest))
+            source = {"pair_id": 0, "prompt_id": "held-out", "category": "software",
+                      "processed_prompt_tokens": 60, "start_token": 16, "end_token": 24}
+            conditions = ["clean", "sparse-spikes", "mixed-scale"]
+            windows = [dict(source, sample=sample, condition=condition) for sample, condition in enumerate(conditions)]
+            windows[0]["distribution"] = "typical"
+            capture = {"stress": {"conditions": conditions}, "splits": {
+                "calibration": {"windows": [dict(windows[0], prompt_id="calibration")], "prompt_count": 1, "window_count": 1,
+                                "token_rows": 8, "tokens_processed": 60},
+                "evaluation": {"windows": windows, "prompt_count": 1, "window_count": 3,
+                               "source_window_count": 1, "token_rows": 24, "tokens_processed": 60},
+            }}
+            metadata_path = directory / "checkpoint.json"
+            metadata_path.write_text(json.dumps({"prompt_capture": capture}))
+            with contextlib.redirect_stdout(io.StringIO()):
+                summarize(csv_path)
+            result = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(result["strata"]["Prompt category"]["software"]["evaluation_windows"], 1)
+            self.assertEqual(result["strata"]["Prompt stress condition"]["sparse-spikes"]["adaptive_calls"], 3)
+            spike = result["paired_prompt_stress"]["sparse-spikes"]
+            self.assertEqual(spike["paired_windows"], 1)
+            self.assertEqual(spike["a8_became_unsafe"], 1)
+            self.assertEqual(spike["mean_delta_adaptive_us"], 20)
+            self.assertEqual(result["paired_prompt_stress"]["mixed-scale"]["mean_delta_adaptive_us"], 40)
+            self.assertIn("clean windows", result["uncertainty_unit"])
+            self.assertIsNone(result["adaptive_speedup_vs_static_bf16_paired_bootstrap_95_interval"])
+            windows[2]["end_token"] = 25
+            metadata_path.write_text(json.dumps({"prompt_capture": capture}))
+            with self.assertRaisesRegex(ValueError, "different source tokens"):
+                summarize(csv_path)
 
 
 if __name__ == "__main__":

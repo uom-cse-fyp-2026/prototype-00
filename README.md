@@ -251,9 +251,12 @@ prompts, while the guard metrics count windows.
 The summary groups results by prompt category, token length, and measured
 activation distribution. The distribution labels use calibration-only
 percentiles. Windows with a peak-to-RMS ratio above P80 are outlier-dominated.
-For the remaining windows, RMS above P80 is high-scale, RMS below P20 is
-low-scale, and other windows are typical. The summary reports actual coverage,
-A8 selections, guard errors, W4-relative error, and latency by group.
+Next, windows with unusually uneven token-row RMS are mixed-scale. Their
+score is `(P90 - P10) / (P90 + P10)` across token rows, compared against the
+calibration P80 for that score. For the remaining windows, RMS above P80 is
+high-scale, RMS below P20 is low-scale, and other windows are typical. The
+summary reports coverage, A8 selections, guard errors, W4-relative error,
+and latency by group.
 Windows from the same prompt can fall in different activation groups.
 The labels describe the workload and never enter the runtime dispatch policy.
 
@@ -264,6 +267,28 @@ the number of windows taken, and `--max-prompt-tokens` controls truncation. Each
 prompt must still contain at least `batch × windows-per-prompt` tokens after
 truncation. The benchmark measures projection error and dispatch on prefill
 activations.
+
+#### Replay paired prompt stress cases
+
+```bash
+just background qwen-bench --prompts --prompt-stress --layer 0 --projection k_proj \
+  --results results/qwen3-8b-paired-stress
+```
+
+The policy is fitted on the 216 clean calibration windows. For each of the
+324 held-out source windows, the experiment replays the clean activation,
+a sparse-spike variant, and a mixed-scale variant with that same frozen policy.
+The default suite produces **972 held-out replays** from **108 held-out prompts**.
+
+- Sparse spikes raise about 0.5% of entries to at least 40 times the clean
+  window RMS, preserving their signs.
+- Mixed scales multiply two of the default eight token rows by 6 and the
+  other six by 0.5. Selected entries and rows are seeded and reproducible.
+
+After the job succeeds, run `just summarize results/qwen3-8b-paired-stress`.
+The summary shows each condition and paired changes from the same clean
+window, including A8 safety transitions, guard decisions, error, and latency.
+Natural distribution, topic, and length tables use the clean windows.
 
 Default managed runs save their console log and actual exit code in
 `results/jobs/<job-id>/`. Full experiments put measurements in its `experiment/`

@@ -147,7 +147,8 @@ def benchmark(args, binary):
             evaluation_samples = capture["splits"]["evaluation"]["window_count"]
             activation_options = ["--calibration-inputs", str(files["calibration"]),
                                   "--evaluation-inputs", str(files["evaluation"])]
-            metadata.update(activations="qwen_prompt_prefill", prompt_capture=capture)
+            source = "qwen_prompt_prefill_with_paired_stress" if args.prompt_stress else "qwen_prompt_prefill"
+            metadata.update(activations=source, prompt_capture=capture)
         command = [str(binary), "projection-bench", "--weights", str(weights), "--results", str(results),
                    "--input", str(columns), "--output", str(rows), "--backend", args.backend,
                    "--batch", str(args.batch), "--group", str(args.group), "--seed", str(args.seed),
@@ -188,6 +189,8 @@ def main():
     bench.add_argument("--sampled", action="store_true")
     bench.add_argument("--prompts", nargs="?", const=PROMPT_SUITE, type=Path, metavar="JSONL",
                        help="capture real prefill activations using the bundled or specified prompt suite")
+    bench.add_argument("--prompt-stress", action="store_true",
+                       help="replay every held-out prompt window clean, with spikes, and with mixed row scales")
     bench.add_argument("--windows-per-prompt", type=int, default=3)
     bench.add_argument("--max-prompt-tokens", type=int, default=256)
     bench.add_argument("--threads", type=int, default=default_threads, help="CPU threads for prompt capture")
@@ -198,6 +201,8 @@ def main():
     if args.command == "benchmark":
         if args.seed < 0:
             bench.error("--seed must be nonnegative")
+        if args.prompt_stress and (args.prompts is None or args.batch < 2):
+            bench.error("--prompt-stress requires --prompts and at least two rows per window")
         if args.prompts is not None:
             if args.samples is not None or args.calibration_samples is not None:
                 bench.error("prompt sample counts come from the suite and --windows-per-prompt")
