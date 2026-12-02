@@ -149,6 +149,59 @@ its W4 reference. Final output error is measured separately. Synthetic
 evaluation characterizes this small model on these inputs. Transformer graphs,
 tokenization, and task accuracy are outside this workflow.
 
+### Run Qwen3-8B on the Ubuntu VM
+
+The `qwen3-8b` preset downloads a pinned [Qwen3-8B checkpoint][qwen-checkpoint]
+into `.deps/huggingface/hub`. The checkpoint is about 16.4 GB. Allow at least
+20 GiB of additional disk space for the checkpoint and model dependencies,
+plus space for the compiler build on a fresh VM. For full generation, plan
+for at least 24 GiB of available RAM at BF16 with a short prompt and output.
+The `--dtype float32` option requires roughly twice the weight memory. The
+native projection benchmark only loads the selected tensor into memory.
+
+From the repository root, start a detached job after installing the VM
+prerequisites listed above. This command also works on a fresh clone.
+
+```bash
+just qwen-setup
+just status
+```
+
+On a fresh clone, the job installs project Python and starts the download
+alongside the LLVM/MLIR toolchain setup. It then builds the prototype with
+the new toolchain. On an existing checkout with the toolchain ready, it
+downloads alongside prototype compilation. A combined job succeeds once
+the build and the checkpoint are ready.
+
+The downloader fetches files directly from Hugging Face with five file
+workers by default, enough to fetch the five weight shards in parallel when
+they are pending. Set `NM_MODEL_DOWNLOAD_WORKERS` to tune file concurrency
+independently of compiler jobs. For example:
+
+```bash
+JOBS=8 LINK_JOBS=2 NM_MODEL_DOWNLOAD_WORKERS=5 just qwen-setup
+```
+
+Use `just logs` to follow progress. Repeating `just qwen-setup` reuses a
+completed toolchain and cached files. To retry only the model download after
+project Python is ready, use `just background model-fetch qwen3-8b`. The
+`--model qwen3-8b` option also works with `just background build` or
+`just setup-bg` when running those steps individually.
+
+After the build succeeds, run either command from the repository root.
+
+```bash
+just qwen-generate --prompt 'Explain activation quantization in one sentence.' --max-new-tokens 32
+just background qwen-bench --layer 0 --projection k_proj --results results/qwen3-8b-layer0-k
+```
+
+`qwen-generate` is the full-model CPU baseline and installs its own pinned CPU
+PyTorch and Transformers dependencies on the first run. It then loads the
+cached snapshot locally. `qwen-bench` measures one attention projection with
+real checkpoint weights and synthetic activations. It calibrates and evaluates
+the native W4/A8 and W4/BF16 executors and writes `benchmark.csv`, `policy.nm`,
+and `checkpoint.json`. Use a fresh results directory for each benchmark.
+
 Default managed runs save their console log and actual exit code in
 `results/jobs/<job-id>/`. Full experiments put measurements in its `experiment/`
 subdirectory: raw calibration/benchmark CSVs, frozen policy, guard metrics,
@@ -181,9 +234,9 @@ original FP32 weights (combined error). BF16 fallback retains W4 weight error.
 Cheap statistics do not certify per-input quality, and sampling can miss rare
 outliers. Report false-safe and false-fallback rates on held-out inputs.
 
-There is no promised speedup, full LLM inference, KV-cache adaptation, global
-MDE controller, runtime JIT or model-quality claim. The NVIDIA GPU is detected
-for provenance but is not required by this CPU prototype.
+The native runtime evaluates linear operators and small sequential models. The
+Qwen CPU baseline uses Transformers for token generation. The project detects
+the NVIDIA GPU for provenance and runs its experiments on CPU.
 
 Details: [Ubuntu setup and disconnect/reconnect](docs/UBUNTU_20_04.md),
 [architecture](docs/ARCHITECTURE.md), [numerical semantics](docs/NUMERICS.md),
@@ -193,3 +246,4 @@ Details: [Ubuntu setup and disconnect/reconnect](docs/UBUNTU_20_04.md),
 [summary]: results/jobs/20261117T173353858666Z-all/experiment/summary.md
 [benchmark]: results/jobs/20261117T173353858666Z-all/experiment/benchmark.csv
 [log]: results/jobs/20261117T173353858666Z-all/experiment/run.log
+[qwen-checkpoint]: https://huggingface.co/Qwen/Qwen3-8B/tree/b968826d9c46dd6066d109eabc6255188de91218

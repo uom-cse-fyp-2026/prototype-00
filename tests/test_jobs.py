@@ -55,13 +55,16 @@ class JobControlTests(unittest.TestCase):
                     mock.patch.object(jobs, "JOBS", directory), mock.patch.object(jobs, "LATEST", control / "latest-job.json"), \
                     mock.patch.object(jobs.shutil, "which", return_value="/usr/bin/tmux"), \
                     mock.patch.object(jobs, "tmux") as tmux, \
-                    mock.patch.dict(os.environ, {"JOBS": "16", "LINK_JOBS": "2"}), contextlib.redirect_stdout(io.StringIO()):
+                    mock.patch.dict(os.environ, {"JOBS": "16", "LINK_JOBS": "2", "NM_MODEL_DOWNLOAD_WORKERS": "5"}), \
+                    contextlib.redirect_stdout(io.StringIO()):
                 args = ["--results", "two words; $(touch sentinel)"]
-                jobs.start("all", args, True)
+                jobs.start("qwen-bench", args, True)
                 _, state = jobs.read_state()
                 self.assertEqual(state["arguments"], args)
                 self.assertEqual(state["status"], "starting")
-                self.assertEqual(state["build_environment"], {"JOBS": "16", "LINK_JOBS": "2"})
+                self.assertEqual(state["build_environment"], {
+                    "JOBS": "16", "LINK_JOBS": "2", "NM_MODEL_DOWNLOAD_WORKERS": "5",
+                })
                 self.assertFalse((root / "sentinel").exists())
                 # Bootstrap Python may have an older unittest.mock: unpack
                 # (positional_args, keyword_args) instead of accessing .args.

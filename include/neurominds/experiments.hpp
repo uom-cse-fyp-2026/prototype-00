@@ -9,6 +9,7 @@ struct Options {
   Backend backend = Backend::Mlir;
   bool sampled = false;
   std::string output = "results", policy = "results/policy.nm", regime = "normal", variant = "adaptive";
+  std::string external_weights;
 };
 struct CalibrationRow {
   Descriptor descriptor;
@@ -24,6 +25,7 @@ using CalibrationInput = std::function<std::vector<float>(const std::string&, st
 Policy calibrate_layer(const Options&, const PackedWeights&, const CalibrationInput&);
 void demonstrate(const Options&);
 void benchmark(const Options&);
+void run_projection_experiment(Options, std::size_t evaluation_samples);
 void projection(const Options&);
 void print_environment();
 void print_metadata();

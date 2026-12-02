@@ -63,6 +63,22 @@ model-run *args:
 model-infer *args:
     @bash ./nm model-infer "$@"
 
+# Download a pinned model snapshot into this VM checkout's cache.
+model-fetch model="qwen3-8b":
+    @bash ./nm model-fetch "$@"
+
+# Prepare the toolchain, build the project, and fetch Qwen3-8B in a detached job.
+qwen-setup:
+    @/usr/bin/python3 tools/jobs.py start --detach qwen-setup
+
+# Benchmark one real attention projection with the native adaptive kernels.
+qwen-bench *args:
+    @bash ./nm qwen-bench "$@"
+
+# Generate text with the full cached Qwen3-8B model on CPU.
+qwen-generate *args:
+    @bash ./nm qwen-generate "$@"
+
 # Build/test/calibrate/demo/benchmark in tmux, like the quant-sensitivity workflow.
 run *args:
     @/usr/bin/python3 tools/jobs.py start all "$@"

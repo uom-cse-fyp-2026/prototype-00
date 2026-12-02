@@ -108,6 +108,7 @@ void write_manifest(const Options& o, const Policy* p, const std::string& kind, 
     << ",\n\"split_scheme\":\"SplitMix64(base XOR index XOR held_out_high_bit)\""
     << ",\n\"scale_fit_calibration_indices\":\"100000..100015, typical inputs, at most 65536 magnitudes\""
     << ",\n\"resident_bytes\":" << resident_bytes() << ",\"peak_resident_bytes\":" << peak_resident_bytes();
+  if (!o.external_weights.empty()) out << ",\n\"weight_source\":\"external_float32_le\",\n\"activations\":\"synthetic\"";
   if (p) out << ",\n\"policy\":{\"id\":" << p->id << ",\"clip\":" << p->clip << ",\"scale\":" << p->scale
     << ",\"guard_enabled\":" << (p->guard_enabled ? "true" : "false") << ",\"max_abs_limit\":" << p->max_abs_limit
     << ",\"clipping_limit\":" << p->clipping_limit << ",\"bf16_us\":" << p->bf16_us << ",\"a8_us\":" << p->a8_us << "}";

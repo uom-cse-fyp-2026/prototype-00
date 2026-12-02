@@ -34,12 +34,30 @@ def run(command, log=None, env=None):
             raise subprocess.CalledProcessError(process.returncode, command)
 
 
+def model_command(*args):
+    python = Path(os.environ["NM_HOST_PREFIX"]) / "bin/python"
+    if not python.is_file():
+        if "--help" not in args and "-h" not in args:
+            raise RuntimeError("Project Python is missing. Run just qwen-setup on the VM.")
+        python = Path(sys.executable)
+    return [str(python), str(ROOT / "tools/model_assets.py"), *map(str, args)]
+
+
+def toolchain_ready():
+    return all(path.is_file() for path in (
+        Path(os.environ["TORCH_MLIR_BUILD"]) / "bin/mlir-opt",
+        Path(os.environ["NM_VENV"]) / "bin/python",
+        Path(os.environ["NM_ENV_ROOT"]) / ".nm/setup-complete.json",
+    ))
+
+
 def build(args=()):
     p = argparse.ArgumentParser(prog="./nm build")
     p.add_argument("--scalar-only", action="store_true")
     p.add_argument("--sanitizers", action="store_true")
     p.add_argument("--config", default=str(ROOT / "configs/prototype.json"))
     p.add_argument("--jobs", type=int, default=int(os.environ.get("JOBS", "2")))
+    p.add_argument("--model", choices=("qwen3-8b",), help="fetch this model in parallel with compilation")
     a = p.parse_args(args)
     if a.jobs < 1:
         p.error("--jobs must be positive")
@@ -52,8 +70,7 @@ def build(args=()):
             command.append("-D" + variable + "=" + os.environ[environment])
     if not a.scalar_only:
         prefix = Path(os.environ["TORCH_MLIR_BUILD"])
-        if not (prefix / "bin/mlir-opt").is_file() or not (Path(os.environ["NM_VENV"]) / "bin/python").is_file() or \
-                not (Path(os.environ["NM_ENV_ROOT"]) / ".nm/setup-complete.json").is_file():
+        if not toolchain_ready():
             raise RuntimeError("Project-local compiler/Python stack is not ready. Run just setup, then check just status before just run.")
         command += ["-DNM_LLVM_BIN=" + str(prefix / "bin"), "-DMLIR_DIR=" + str(prefix / "lib/cmake/mlir"),
                     "-DLLVM_DIR=" + str(prefix / "lib/cmake/llvm")]
@@ -72,8 +89,36 @@ def build(args=()):
                             if Path(compiler).is_file():
                                 command.append("-D" + variable + "=" + compiler)
                             break
-    run(command)
-    run(["cmake", "--build", BUILD, "--parallel", a.jobs])
+    downloader = None
+    if a.model is not None:
+        fetch = model_command("fetch", a.model)
+        print("+ " + " ".join(fetch), flush=True)
+        downloader = subprocess.Popen(fetch, cwd=ROOT)
+    try:
+        run(command)
+        run(["cmake", "--build", BUILD, "--parallel", a.jobs])
+    except KeyboardInterrupt:
+        if downloader is not None:
+            downloader.wait()
+        raise
+    except (subprocess.CalledProcessError, OSError):
+        if downloader is not None:
+            print("Build failed. Waiting for the checkpoint download to finish.", file=sys.stderr, flush=True)
+            downloader.wait()
+        raise
+    if downloader is not None and downloader.wait() != 0:
+        raise RuntimeError("Build completed. Checkpoint download failed. Retry with just model-fetch " + a.model + ".")
+
+
+def qwen_setup(args):
+    parser = argparse.ArgumentParser(prog="./nm qwen-setup", description="Build the project and cache Qwen3-8B.")
+    parser.parse_args(args)
+    if toolchain_ready():
+        build(["--model", "qwen3-8b"])
+        return
+    run(["bash", ROOT / "scripts/setup_toolchain.sh", "--model", "qwen3-8b"])
+    # Reload env.sh so the first native build uses the toolchain just installed.
+    run(["bash", ROOT / "nm", "build"])
 
 
 def doctor():
@@ -208,6 +253,8 @@ def container(command, args):
     if not shutil.which("docker"):
         raise RuntimeError("Docker is not installed/on PATH. Use native project-local just setup, or install Docker separately; see docs/UBUNTU_20_04.md")
     if command == "setup":
+        if args:
+            raise ValueError("Container setup takes no extra arguments. Fetch model checkpoints on the VM host.")
         run(["docker", "build", "--progress=plain", "-t", IMAGE, "."])
     else:
         run(["docker", "run", "--rm", "--user", str(os.getuid()) + ":" + str(os.getgid()),
@@ -230,7 +277,7 @@ def main():
         return
     os.chdir(ROOT)
     if command in ("help", "--help", "-h"):
-        print(__doc__ + "\n\n./nm doctor | setup | build | test | calibrate | demo | run | bench | model-run | model-infer | summarize | all | sweep | collect\n"
+        print(__doc__ + "\n\n./nm doctor | setup | build | test | calibrate | demo | run | bench | model-run | model-infer | model-fetch | qwen-setup | qwen-bench | qwen-generate | summarize | all | sweep | collect\n"
               "Append --container to use the optional Ubuntu 24.04 compiler image on the Ubuntu 20.04 host.\n"
               "Dependencies are local to this checkout: .venv and .deps.\n"
               "Use just setup/run for tmux; just setup-bg/start to detach immediately; just attach/status/stop.\n"
@@ -239,6 +286,15 @@ def main():
         build(args)
     elif command == "setup":
         run(["bash", ROOT / "scripts/setup_toolchain.sh", *args])
+    elif command == "model-fetch":
+        run(model_command("fetch", *args))
+    elif command == "qwen-setup":
+        qwen_setup(args)
+    elif command == "qwen-bench":
+        binary_path = BUILD / "neurominds_demo" if {"--help", "-h"}.intersection(args) else binary()
+        run(model_command("benchmark", "--binary=" + str(binary_path), *args))
+    elif command == "qwen-generate":
+        run(model_command("generate", *args))
     elif command in ("doctor", "env"):
         doctor()
     elif command == "test":
@@ -268,6 +324,8 @@ if __name__ == "__main__":
     except subprocess.CalledProcessError as error:
         print("FAILED (exit %s): %s" % (error.returncode, error.cmd), file=sys.stderr)
         sys.exit(error.returncode)
+    except KeyboardInterrupt:
+        sys.exit(130)
     except (RuntimeError, ValueError, OSError) as error:
         print("ERROR: " + str(error), file=sys.stderr)
         sys.exit(1)

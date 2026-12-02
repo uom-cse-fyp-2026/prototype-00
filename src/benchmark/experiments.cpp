@@ -6,6 +6,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <random>
 
@@ -211,10 +212,9 @@ void demonstrate(const Options& o) {
   const auto c = executor.counters();
   std::cout << "cache_hits=" << c.hits << " misses=" << c.misses << " invalidations=" << c.invalidations << " fallbacks=" << c.fallbacks << '\n';
 }
-void benchmark(const Options& o) {
-  check_options(o); directory(o.output);
-  const auto p = load_policy(o.policy); require_matching(o, p);
-  const auto original = synthetic_weights(o.shape, o.seed); const auto w = quantize_weights(original, o.shape);
+namespace {
+void benchmark_weights(const Options& o, const Policy& p, const std::vector<float>& original,
+                       const PackedWeights& w) {
   std::ofstream csv(o.output + "/benchmark.csv");
   if (!csv) throw std::runtime_error("cannot write benchmark.csv");
   csv << "sample,repeat,seed,regime,mode,selected,cache_hit,cache_miss,invalidations,fallback,total_us,preparation_us,kernel_us,inspector_us,validity_us,decision_us,dispatch_us,error_w4,error_fp32,actual_a8_safe,guard_accept,max_abs,clipping_fraction,inspected_bytes,weight_bytes,weight_capacity_bytes,metadata_bytes,resident_bytes,peak_resident_bytes\n";
@@ -289,6 +289,51 @@ void benchmark(const Options& o) {
   std::cout << "False-safe=" << false_safe << '/' << unsafe_count << " unsafe; false-fallback=" << false_fallback << '/' << safe_count
     << " safe; packed+scales=" << w.bytes() << " bytes; checksum=" << observed_checksum << "\nSaved " << o.output << "/benchmark.csv\n";
 }
+
+std::vector<float> load_projection_weights(const std::string& path, const Shape& shape) {
+  static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559, "IEEE binary32 required");
+  const std::uint16_t one = 1;
+  if (*reinterpret_cast<const unsigned char*>(&one) != 1)
+    throw std::runtime_error("binary projection weights require a little-endian host");
+
+  const auto count = product(shape.input, shape.output);
+  const auto bytes = count * sizeof(float);
+  std::ifstream input(path, std::ios::binary | std::ios::ate);
+  if (!input || input.tellg() != static_cast<std::streamoff>(bytes))
+    throw std::invalid_argument("projection weights must contain exactly " + std::to_string(bytes) + " bytes: " + path);
+  std::vector<float> original(count);
+  input.seekg(0);
+  if (!input.read(reinterpret_cast<char*>(original.data()), static_cast<std::streamsize>(bytes)) ||
+      input.peek() != std::ifstream::traits_type::eof())
+    throw std::runtime_error("cannot read complete projection weights: " + path);
+  return original;
+}
+}
+
+void benchmark(const Options& o) {
+  check_options(o); directory(o.output);
+  const auto p = load_policy(o.policy); require_matching(o, p);
+  const auto original = synthetic_weights(o.shape, o.seed); const auto w = quantize_weights(original, o.shape);
+  benchmark_weights(o, p, original, w);
+}
+
+void run_projection_experiment(Options o, std::size_t evaluation_samples) {
+  check_options(o);
+  if (o.external_weights.empty()) throw std::invalid_argument("projection-bench requires --weights FILE");
+  if (o.samples < generated::minimum_guard_accepts || !evaluation_samples || evaluation_samples > 4096)
+    throw std::invalid_argument("too few calibration samples or evaluation samples outside [1,4096]");
+  const auto original = load_projection_weights(o.external_weights, o.shape);
+  const auto weights = quantize_weights(original, o.shape);
+  if (!std::filesystem::create_directories(o.output))
+    throw std::invalid_argument("projection-bench requires a new results directory: " + o.output);
+  o.policy = (std::filesystem::path(o.output) / "policy.nm").string();
+  const auto policy = calibrate_layer(o, weights, [&](const std::string& regime, std::uint64_t seed) {
+    return synthetic_input(o.shape, regime, seed);
+  });
+  o.samples = evaluation_samples;
+  benchmark_weights(o, policy, original, weights);
+}
+
 void projection(const Options& o) {
   check_options(o);
   const auto original = synthetic_weights(o.shape, o.seed); const auto w = quantize_weights(original, o.shape);
