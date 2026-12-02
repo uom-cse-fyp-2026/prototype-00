@@ -197,10 +197,45 @@ just background qwen-bench --layer 0 --projection k_proj --results results/qwen3
 
 `qwen-generate` is the full-model CPU baseline and installs its own pinned CPU
 PyTorch and Transformers dependencies on the first run. It then loads the
-cached snapshot locally. `qwen-bench` measures one attention projection with
-real checkpoint weights and synthetic activations. It calibrates and evaluates
+cached snapshot locally. By default, `qwen-bench` measures one attention
+projection with real checkpoint weights and synthetic activations. It calibrates and evaluates
 the native W4/A8 and W4/BF16 executors and writes `benchmark.csv`, `policy.nm`,
 and `checkpoint.json`. Use a fresh results directory for each benchmark.
+
+#### Benchmark with text prompts
+
+Use `--prompts` to run the bundled prompt suite through Qwen's BF16 prefill
+and capture the inputs at the selected attention projection. The native
+benchmark fits its policy on the calibration captures and evaluates the
+frozen policy on captures from different prompts.
+
+```bash
+just background qwen-bench --prompts --layer 0 --projection k_proj --results results/qwen3-8b-prompts
+just status
+```
+
+After the job succeeds, run `just summarize results/qwen3-8b-prompts`.
+
+| Split | Distinct prompts | Eight-token windows | Token activation rows |
+| --- | ---: | ---: | ---: |
+| Calibration | 36 | 72 | 576 |
+| Held-out evaluation | 72 | 144 | 1,152 |
+
+The [bundled suite](examples/qwen_prompts.jsonl) covers nine categories and
+contains 108 prompts ranging from 30 to 210 Qwen tokens. Each prompt provides
+two non-overlapping windows. On Qwen3-8B, each token row contains 4,096 values
+at the default key projection, so the default operator call uses an
+`8 × 4096` activation matrix. `checkpoint.json` records the prompt IDs, token
+lengths, window positions, and hashes. The latency interval resamples whole
+prompts, while the guard metrics count windows.
+
+For a larger or domain-specific workload, pass `--prompts path/to/prompts.jsonl`.
+Each JSONL record takes `id`, `split` (`calibration` or `evaluation`), `category`,
+and `text`. `--batch` controls tokens per window, `--windows-per-prompt` controls
+the number of windows taken, and `--max-prompt-tokens` controls truncation. Each
+prompt must still contain at least `batch × windows-per-prompt` tokens after
+truncation. The benchmark measures projection error and dispatch on prefill
+activations.
 
 Default managed runs save their console log and actual exit code in
 `results/jobs/<job-id>/`. Full experiments put measurements in its `experiment/`

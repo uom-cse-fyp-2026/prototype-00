@@ -19,6 +19,7 @@ void help() {
     "  --results DIR --policy FILE --regime normal|outliers|shifted|mixed|zero\n"
     "  --variant fp32|w4-reference|bf16|a8|adaptive\n"
     "neurominds_demo projection-bench --weights FILE --input K --output N --results NEW_DIR [--evaluation-samples N]\n"
+    "  [--calibration-inputs F32_FILE --evaluation-inputs F32_FILE]\n"
     "neurominds_demo model-run --model FILE --results NEW_DIR [--batch N --group G --samples N --evaluation-samples N]\n"
     "neurominds_demo model-infer --results RUN_DIR --input-file FILE\n"
     "Use ./nm test for automated CTest coverage and ./nm all for the VM workflow.\n";
@@ -65,6 +66,8 @@ int main(int argc, char** argv) {
       else if (arg == "--variant") options.variant = value;
       else if (model_run && arg == "--model") model_options.model_path = value;
       else if (projection_bench && arg == "--weights") options.external_weights = value;
+      else if (projection_bench && arg == "--calibration-inputs") options.calibration_inputs = value;
+      else if (projection_bench && arg == "--evaluation-inputs") options.evaluation_inputs = value;
       else if ((model_run || projection_bench) && arg == "--evaluation-samples") model_options.evaluation_samples = integer(value);
       else if (model_infer && arg == "--input-file") model_options.input_path = value;
       else if (arg == "--backend") {

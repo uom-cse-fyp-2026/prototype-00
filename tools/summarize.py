@@ -65,16 +65,42 @@ def summarize(path):
         entry["max_resident_bytes"] = max(int(row["resident_bytes"]) for row in group)
         entry["max_peak_resident_bytes"] = max(int(row["peak_resident_bytes"]) for row in group)
         summaries[mode] = entry
-    paired = []
+    checkpoint = path.parent / "checkpoint.json"
+    capture = None
+    if manifest.get("activations") == "external_float32_le" and checkpoint.is_file():
+        capture = json.loads(checkpoint.read_text()).get("prompt_capture")
+    prompt_ids = {}
+    if capture:
+        windows = capture["splits"]["evaluation"]["windows"]
+        prompt_ids = {str(window["sample"]): window["prompt_id"] for window in windows}
+        if len(prompt_ids) != len(windows) or prompt_ids.keys() != sample_means["static_bf16"].keys() or \
+                prompt_ids.keys() != sample_means["adaptive"].keys():
+            raise ValueError("Prompt window metadata does not match held-out benchmark samples")
+    grouped_pairs = defaultdict(list)
     for index, static in sample_means["static_bf16"].items():
         adaptive = sample_means["adaptive"].get(index)
         if adaptive:
-            paired.append((statistics.mean(static), statistics.mean(adaptive)))
+            grouped_pairs[prompt_ids.get(index, index)].append((statistics.mean(static), statistics.mean(adaptive)))
+    paired = []
+    for pairs in grouped_pairs.values():
+        static, adaptive = zip(*pairs)
+        paired.append((statistics.mean(static), statistics.mean(adaptive)))
+    uncertainty_unit = "held-out input, resampling its paired mean latencies; not independent VM sessions"
+    if capture:
+        uncertainty_unit = "held-out prompt, resampling its paired mean latencies across windows"
+    elif manifest.get("activations") == "external_float32_le":
+        uncertainty_unit = "unavailable for external activations without prompt provenance"
+        paired = []
     interval = confidence_interval(paired)
     guard = json.loads((path.parent / "guard_metrics.json").read_text())
     result = {"manifest": manifest, "modes": summaries, "guard": guard,
               "adaptive_speedup_vs_static_bf16_paired_bootstrap_95_interval": interval,
-              "uncertainty_unit": "held-out input, resampling its paired mean latencies; not independent VM sessions"}
+              "uncertainty_unit": uncertainty_unit}
+    if capture:
+        result["prompt_coverage"] = {
+            split: {key: stats[key] for key in ("prompt_count", "window_count", "token_rows", "tokens_processed")}
+            for split, stats in capture["splits"].items()
+        }
     (path.parent / "summary.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
     lines = ["# Measured operator results", "", "Backend: `%s`; shape: `%s`." % (manifest["backend"], shape), "",
              "Preliminary VM measurements. Quantization quality is operator-level; no model perplexity or energy result is implied.", "",
@@ -99,6 +125,12 @@ def summarize(path):
               "- Unsafe among accepted: %s / %s accepted inputs." % (guard["false_safe"], guard["accepted"]), ""]
     if interval:
         lines += [f"Paired bootstrap 95% interval for static-BF16/adaptive latency ratio: **{interval[0]:.3f} to {interval[1]:.3f}**. Values below 1 favor static BF16.", ""]
+    if capture:
+        lines += ["Guard counts are per window. The bootstrap uses whole prompts as its resampling unit.", ""]
+        for split, stats in result["prompt_coverage"].items():
+            lines += [f"- {split.title()} used {stats['prompt_count']} prompts, {stats['window_count']} windows, "
+                      f"and {stats['token_rows']} token rows from {stats['tokens_processed']} processed tokens."]
+        lines += [""]
     memory_row = rows[-1]
     lines += ["- Packed weights + FP32 group scales: %s bytes (vector capacity: %s bytes)." % (memory_row["weight_bytes"], memory_row["weight_capacity_bytes"]),
               "- Metadata reservation estimate: %s bytes; allocator bookkeeping is covered only by measured RSS." % memory_row["metadata_bytes"],

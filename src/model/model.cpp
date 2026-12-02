@@ -189,7 +189,7 @@ void calibrate_model(Model& model, const Options& options, const fs::path& run) 
     layer_options.policy = (layer_directory(run, index) / "policy.nm").string();
     std::cout << "Calibrating layer " << index << " (" << layer.shape.input
               << " -> " << layer.shape.output << ")\n";
-    layer.policy = calibrate_layer(layer_options, layer.packed, [&](const std::string& regime, std::uint64_t seed) {
+    layer.policy = calibrate_layer(layer_options, layer.packed, [&](std::size_t, const std::string& regime, std::uint64_t seed) {
       auto values = synthetic_input(model.front().shape, regime, seed);
       // Fit each policy on activations propagated by the conservative upstream model.
       // Evaluation runs the actual selected paths, so downstream activations can differ.

@@ -9,7 +9,7 @@ struct Options {
   Backend backend = Backend::Mlir;
   bool sampled = false;
   std::string output = "results", policy = "results/policy.nm", regime = "normal", variant = "adaptive";
-  std::string external_weights;
+  std::string external_weights, calibration_inputs, evaluation_inputs;
 };
 struct CalibrationRow {
   Descriptor descriptor;
@@ -20,9 +20,9 @@ std::vector<float> synthetic_weights(const Shape&, std::uint64_t seed);
 std::uint64_t split_seed(std::uint64_t base, bool held_out, std::size_t index);
 void fit_guard(Policy&, const std::vector<CalibrationRow>&);
 Policy calibrate(const Options&);
-// Each call supplies the activations observed at this layer for the named regime/seed.
-using CalibrationInput = std::function<std::vector<float>(const std::string&, std::uint64_t)>;
-Policy calibrate_layer(const Options&, const PackedWeights&, const CalibrationInput&);
+// External inputs use the sample index. Synthetic inputs use the regime and seed.
+using ExperimentInput = std::function<std::vector<float>(std::size_t, const std::string&, std::uint64_t)>;
+Policy calibrate_layer(const Options&, const PackedWeights&, const ExperimentInput&);
 void demonstrate(const Options&);
 void benchmark(const Options&);
 void run_projection_experiment(Options, std::size_t evaluation_samples);

@@ -15,6 +15,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parent.parent
 REQUIREMENTS = ROOT / "configs/model-requirements.txt"
 GENERATION_REQUIREMENTS = ROOT / "configs/qwen-generation-requirements.txt"
+PROMPT_SUITE = ROOT / "examples/qwen_prompts.jsonl"
 MODEL = "qwen3-8b"
 REPO = "Qwen/Qwen3-8B"
 REVISION = "b968826d9c46dd6066d109eabc6255188de91218"
@@ -136,14 +137,25 @@ def benchmark(args, binary):
         weights = Path(directory) / "weights.f32"
         metadata = export_projection(snapshot, args.layer, args.projection, weights)
         rows, columns = metadata["weight_shape"]
+        calibration_samples, evaluation_samples = args.calibration_samples, args.samples
+        activation_options = []
+        if args.prompts is not None:
+            from qwen_prompt_inputs import capture_inputs
+
+            files, capture = capture_inputs(args, snapshot, Path(directory), columns)
+            calibration_samples = capture["splits"]["calibration"]["window_count"]
+            evaluation_samples = capture["splits"]["evaluation"]["window_count"]
+            activation_options = ["--calibration-inputs", str(files["calibration"]),
+                                  "--evaluation-inputs", str(files["evaluation"])]
+            metadata.update(activations="qwen_prompt_prefill", prompt_capture=capture)
         command = [str(binary), "projection-bench", "--weights", str(weights), "--results", str(results),
                    "--input", str(columns), "--output", str(rows), "--backend", args.backend,
                    "--batch", str(args.batch), "--group", str(args.group), "--seed", str(args.seed),
-                   "--samples", str(args.calibration_samples), "--evaluation-samples", str(args.samples),
-                   "--repeats", str(args.repeats), "--warmup", str(args.warmup)]
+                   "--samples", str(calibration_samples), "--evaluation-samples", str(evaluation_samples),
+                   "--repeats", str(args.repeats), "--warmup", str(args.warmup), *activation_options]
         if args.sampled:
             command.append("--sampled")
-        print(f"Benchmarking {metadata['tensor']} ({rows} x {columns}) with synthetic activations", flush=True)
+        print(f"Benchmarking {metadata['tensor']} ({rows} x {columns}) with {metadata['activations']} activations", flush=True)
         subprocess.run(command, cwd=ROOT, check=True)
     (results / "checkpoint.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
     print(f"Saved checkpoint provenance to {results / 'checkpoint.json'}", flush=True)
@@ -157,7 +169,8 @@ def main():
     generation = subparsers.add_parser("generate")
     generation.add_argument("--prompt", required=True)
     generation.add_argument("--max-new-tokens", type=int, default=32)
-    generation.add_argument("--threads", type=int, default=min(8, len(os.sched_getaffinity(0))))
+    default_threads = min(8, len(os.sched_getaffinity(0)))
+    generation.add_argument("--threads", type=int, default=default_threads)
     generation.add_argument("--dtype", choices=("bfloat16", "float32"), default="bfloat16")
     bench = subparsers.add_parser("benchmark")
     bench.add_argument("--binary", type=Path, required=True, help=argparse.SUPPRESS)
@@ -165,19 +178,38 @@ def main():
     bench.add_argument("--layer", type=int, choices=range(36), default=0, metavar="0-35")
     bench.add_argument("--projection", choices=("q_proj", "k_proj", "v_proj", "o_proj"), default="k_proj")
     bench.add_argument("--backend", choices=("mlir", "scalar"), default="mlir")
-    bench.add_argument("--batch", type=int, default=1)
+    bench.add_argument("--batch", type=int, help="token rows per sample (default: 8 with prompts, 1 otherwise)")
     bench.add_argument("--group", type=int, default=32)
     bench.add_argument("--seed", type=int, default=4533)
-    bench.add_argument("--calibration-samples", type=int, default=16)
-    bench.add_argument("--samples", type=int, default=4)
+    bench.add_argument("--calibration-samples", type=int, help="synthetic calibration samples (default: 16)")
+    bench.add_argument("--samples", type=int, help="synthetic evaluation samples (default: 4)")
     bench.add_argument("--repeats", type=int, default=3)
     bench.add_argument("--warmup", type=int, default=1)
     bench.add_argument("--sampled", action="store_true")
+    bench.add_argument("--prompts", nargs="?", const=PROMPT_SUITE, type=Path, metavar="JSONL",
+                       help="capture real prefill activations using the bundled or specified prompt suite")
+    bench.add_argument("--windows-per-prompt", type=int, default=2)
+    bench.add_argument("--max-prompt-tokens", type=int, default=256)
+    bench.add_argument("--threads", type=int, default=default_threads, help="CPU threads for prompt capture")
     args = parser.parse_args()
     if args.command == "generate":
         if not args.prompt.strip() or args.max_new_tokens < 1 or args.threads < 1:
             generation.error("provide a nonempty prompt and positive token and thread counts")
-    enter_model_environment(generation=args.command == "generate")
+    if args.command == "benchmark":
+        if args.prompts is not None:
+            if args.samples is not None or args.calibration_samples is not None:
+                bench.error("prompt sample counts come from the suite and --windows-per-prompt")
+            args.batch = 8 if args.batch is None else args.batch
+            if min(args.batch, args.threads, args.windows_per_prompt, args.max_prompt_tokens) < 1:
+                bench.error("batch, threads, window count, and prompt length must be positive")
+            if args.batch * args.windows_per_prompt > args.max_prompt_tokens:
+                bench.error("prompt length must allow a full set of non-overlapping windows")
+        else:
+            args.batch = 1 if args.batch is None else args.batch
+            args.calibration_samples = 16 if args.calibration_samples is None else args.calibration_samples
+            args.samples = 4 if args.samples is None else args.samples
+    wants_torch = args.command == "generate" or (args.command == "benchmark" and args.prompts is not None)
+    enter_model_environment(generation=wants_torch)
     if args.command == "fetch":
         print(f"Checkpoint ready: {checkpoint()}", flush=True)
     elif args.command == "generate":
