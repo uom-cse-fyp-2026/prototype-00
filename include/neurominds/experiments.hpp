@@ -2,6 +2,7 @@
 #include "runtime.hpp"
 #include <functional>
 namespace nm {
+inline constexpr std::size_t projection_scale_probes = 32;
 struct Options {
   Shape shape;
   std::uint64_t seed = 4533;

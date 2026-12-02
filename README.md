@@ -198,9 +198,25 @@ just background qwen-bench --layer 0 --projection k_proj --results results/qwen3
 `qwen-generate` is the full-model CPU baseline and installs its own pinned CPU
 PyTorch and Transformers dependencies on the first run. It then loads the
 cached snapshot locally. By default, `qwen-bench` measures one attention
-projection with real checkpoint weights and synthetic activations. It calibrates and evaluates
-the native W4/A8 and W4/BF16 executors and writes `benchmark.csv`, `policy.nm`,
-and `checkpoint.json`. Use a fresh results directory for each benchmark.
+projection with real checkpoint weights and synthetic activations. It writes
+`benchmark.csv`, `policy.nm`, and `checkpoint.json`. Use a fresh results
+directory for each benchmark.
+
+#### Benchmark with controlled synthetic inputs
+
+The synthetic workload has 128 calibration and 256 held-out windows, with
+32 calibration and 64 held-out windows in each of four regimes. The regimes
+are standard normal inputs, sparse outliers, a higher input scale, and a
+mixture of scales. The activation scale also uses 32 separate normal probes.
+Both synthetic and text modes default to eight activation rows per window.
+
+```bash
+just background qwen-bench --layer 0 --projection k_proj --results results/qwen3-8b-synthetic
+```
+
+Use `--calibration-samples` and `--samples` to change the synthetic counts.
+Multiples of four keep the regimes balanced. After the job succeeds, run
+`just summarize results/qwen3-8b-synthetic` for the per-regime breakdown.
 
 #### Benchmark with text prompts
 
@@ -218,16 +234,28 @@ After the job succeeds, run `just summarize results/qwen3-8b-prompts`.
 
 | Split | Distinct prompts | Eight-token windows | Token activation rows |
 | --- | ---: | ---: | ---: |
-| Calibration | 36 | 72 | 576 |
-| Held-out evaluation | 72 | 144 | 1,152 |
+| Calibration | 72 | 216 | 1,728 |
+| Held-out evaluation | 108 | 324 | 2,592 |
 
 The [bundled suite](examples/qwen_prompts.jsonl) covers nine categories and
-contains 108 prompts ranging from 30 to 210 Qwen tokens. Each prompt provides
-two non-overlapping windows. On Qwen3-8B, each token row contains 4,096 values
-at the default key projection, so the default operator call uses an
+contains 180 prompts ranging from 30 to 210 Qwen tokens. Each category contains
+eight calibration and twelve held-out prompts. Every prompt provides three
+non-overlapping windows. The experiment shuffles prompt order using `--seed`
+while preserving the splits.
+On Qwen3-8B, each token row contains 4,096 values at the default key
+projection, so the default operator call uses an
 `8 × 4096` activation matrix. `checkpoint.json` records the prompt IDs, token
 lengths, window positions, and hashes. The latency interval resamples whole
 prompts, while the guard metrics count windows.
+
+The summary groups results by prompt category, token length, and measured
+activation distribution. The distribution labels use calibration-only
+percentiles. Windows with a peak-to-RMS ratio above P80 are outlier-dominated.
+For the remaining windows, RMS above P80 is high-scale, RMS below P20 is
+low-scale, and other windows are typical. The summary reports actual coverage,
+A8 selections, guard errors, W4-relative error, and latency by group.
+Windows from the same prompt can fall in different activation groups.
+The labels describe the workload and never enter the runtime dispatch policy.
 
 For a larger or domain-specific workload, pass `--prompts path/to/prompts.jsonl`.
 Each JSONL record takes `id`, `split` (`calibration` or `evaluation`), `category`,

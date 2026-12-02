@@ -123,10 +123,12 @@ Policy calibrate_layer(const Options& o, const PackedWeights& weights, const Exp
   // Spread the magnitude budget across calibration windows for captured activations.
   const std::size_t cap = 65536;
   const bool external = !o.calibration_inputs.empty();
-  const auto scale_count = external ? o.samples : 16;
+  const bool spread_budget = !o.external_weights.empty();
+  const auto synthetic_scale_count = spread_budget ? projection_scale_probes : 16;
+  const auto scale_count = external ? o.samples : synthetic_scale_count;
   for (std::size_t i = 0; i < scale_count && magnitudes.size() < cap; ++i) {
     const auto x = input(i, input_regime(o, 0), split_seed(o.seed, false, 100000 + i));
-    const auto budget = external ? cap / scale_count + (i < cap % scale_count) : cap - magnitudes.size();
+    const auto budget = spread_budget ? cap / scale_count + (i < cap % scale_count) : cap - magnitudes.size();
     const auto take = std::min(x.size(), budget);
     for (std::size_t j = 0; j < take; ++j) magnitudes.push_back(std::abs(x[j * x.size() / take]));
   }

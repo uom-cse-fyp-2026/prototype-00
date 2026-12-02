@@ -3,6 +3,9 @@
 from collections import Counter
 import hashlib
 import json
+import math
+import random
+from statistics import quantiles
 
 
 def load_prompts(contents):
@@ -29,6 +32,25 @@ def load_prompts(contents):
     return entries
 
 
+def label_distributions(splits):
+    calibration = splits["calibration"]["windows"]
+    low_rms, _, _, high_rms = quantiles([window["rms"] for window in calibration], n=5, method="inclusive")
+    _, _, _, high_peak_ratio = quantiles([window["peak_to_rms"] for window in calibration], n=5, method="inclusive")
+    for stats in splits.values():
+        for window in stats["windows"]:
+            if window["peak_to_rms"] > high_peak_ratio:
+                label = "outlier-dominated"
+            elif window["rms"] > high_rms:
+                label = "high-scale"
+            elif window["rms"] < low_rms:
+                label = "low-scale"
+            else:
+                label = "typical"
+            window["distribution"] = label
+        stats["distribution_counts"] = dict(Counter(window["distribution"] for window in stats["windows"]))
+    return {"fit_split": "calibration", "rms_p20": low_rms, "rms_p80": high_rms, "peak_to_rms_p80": high_peak_ratio}
+
+
 def capture_inputs(args, snapshot, directory, width):
     import numpy as np
     import torch
@@ -41,6 +63,7 @@ def capture_inputs(args, snapshot, directory, width):
     eval_windows = counts["evaluation"] * args.windows_per_prompt
     if not 8 <= cal_windows <= 4096 or not 1 <= eval_windows <= 4096:
         raise ValueError("Prompt suite must provide 8–4096 calibration and 1–4096 evaluation windows")
+    random.Random(args.seed).shuffle(prompts)
 
     tokenizer = transformers.AutoTokenizer.from_pretrained(snapshot, local_files_only=True)
     tokens = []
@@ -99,12 +122,17 @@ def capture_inputs(args, snapshot, directory, width):
                 start = span // 2 if args.windows_per_prompt == 1 else index * span // (args.windows_per_prompt - 1)
                 end = start + args.batch
                 values = np.ascontiguousarray(activations[0, start:end].float().numpy(), dtype="<f4")
+                peak = float(np.abs(values).max())
+                rms = math.sqrt(float(np.mean(np.square(values, dtype=np.float64))))
+                if not math.isfinite(rms):
+                    raise ValueError(f"Nonfinite activation for prompt {prompt['id']}")
                 payload = memoryview(values).cast("B")
                 streams[split].write(payload)
                 digests[split].update(payload)
                 stats["windows"].append({"sample": len(stats["windows"]), "prompt_id": prompt["id"],
                                          "category": prompt["category"], "original_prompt_tokens": original_length,
-                                         "processed_prompt_tokens": len(ids), "start_token": start, "end_token": end})
+                                         "processed_prompt_tokens": len(ids), "start_token": start, "end_token": end,
+                                         "rms": rms, "peak_to_rms": peak / rms if rms else 0.0})
                 stats["token_rows"] += args.batch
             if number % 8 == 0 or number == len(prompts):
                 print(f"Captured prompt {number}/{len(prompts)}", flush=True)
@@ -115,6 +143,8 @@ def capture_inputs(args, snapshot, directory, width):
     provenance = {"source": args.prompts.name, "sha256": hashlib.sha256(contents).hexdigest(),
                   "capture_dtype": "bfloat16", "threads": args.threads, "max_prompt_tokens": args.max_prompt_tokens,
                   "tokens_per_window": args.batch, "windows_per_prompt": args.windows_per_prompt,
+                  "prompt_order_seed": args.seed,
                   "torch_version": torch.__version__, "transformers_version": transformers.__version__,
+                  "distribution_cutoffs": label_distributions(split_metadata),
                   "splits": split_metadata}
     return files, provenance

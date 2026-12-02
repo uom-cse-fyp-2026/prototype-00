@@ -6,7 +6,7 @@ import json
 import math
 import random
 import statistics
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 
@@ -26,6 +26,80 @@ def confidence_interval(pairs):
         adaptive = statistics.mean(item[1] for item in selected)
         draws.append(baseline / adaptive)
     return [percentile(draws, .025), percentile(draws, .975)]
+
+
+def prompt_length(window):
+    tokens = window["processed_prompt_tokens"]
+    if tokens < 64:
+        return "under 64 tokens"
+    if tokens < 128:
+        return "64–127 tokens"
+    return "128+ tokens"
+
+
+def compare_groups(labels, calibration_counts, adaptive_rows, baselines, prompt_ids):
+    groups = defaultdict(list)
+    for sample, label in labels.items():
+        if label and sample in adaptive_rows:
+            groups[label].append(sample)
+
+    result = {}
+    for label in sorted(set(groups).union(label for label in calibration_counts if label)):
+        samples = groups[label]
+        rows = [row for sample in samples for row in adaptive_rows[sample]]
+        flags = [(int(adaptive_rows[sample][0]["actual_a8_safe"]), int(adaptive_rows[sample][0]["guard_accept"]))
+                 for sample in samples]
+        safe = sum(actual for actual, _ in flags)
+        adaptive_mean = statistics.mean(float(row["total_us"]) for row in rows) if rows else None
+        static_mean = statistics.mean(statistics.mean(baselines[sample]) for sample in samples) if samples else None
+        result[label] = {
+            "calibration_windows": calibration_counts.get(label, 0), "evaluation_windows": len(samples),
+            "distinct_evaluation_prompts": len({prompt_ids[sample] for sample in samples}) if prompt_ids else None,
+            "adaptive_a8_calls": sum(row["selected"] == "w4_a8" for row in rows), "adaptive_calls": len(rows),
+            "actual_unsafe": len(samples) - safe, "actual_safe": safe,
+            "false_safe": sum(not actual and accepted for actual, accepted in flags),
+            "false_fallback": sum(actual and not accepted for actual, accepted in flags),
+            "mean_adaptive_error_w4": statistics.mean(float(row["error_w4"]) for row in rows) if rows else None,
+            "mean_adaptive_us": adaptive_mean, "mean_static_bf16_us": static_mean,
+            "adaptive_speedup_vs_static_bf16": static_mean / adaptive_mean if rows else None,
+        }
+    return result
+
+
+def stratify_results(path, manifest, capture, modes, baselines, prompt_ids):
+    adaptive = defaultdict(list)
+    for row in modes["adaptive"]:
+        if row["sample"] in baselines:
+            adaptive[row["sample"]].append(row)
+    if not adaptive:
+        return {}
+    first = next(iter(adaptive.values()))[0]
+    if "actual_a8_safe" not in first or "guard_accept" not in first:
+        return {}  # Older reports may lack per-sample guard labels.
+
+    if capture:
+        calibration = capture["splits"]["calibration"]["windows"]
+        evaluation = capture["splits"]["evaluation"]["windows"]
+        dimensions = {"Prompt category": lambda window: window.get("category"),
+                      "Prompt length": prompt_length,
+                      "Activation distribution": lambda window: window.get("distribution")}
+        tables = {}
+        for name, label in dimensions.items():
+            labels = {str(window["sample"]): label(window) for window in evaluation}
+            table = compare_groups(labels, Counter(map(label, calibration)), adaptive, baselines, prompt_ids)
+            if table:
+                tables[name] = table
+        return tables
+
+    if manifest.get("activations") == "external_float32_le" or "regime" not in first:
+        return {}
+    calibration_counts = Counter()
+    calibration_file = path.parent / "calibration.csv"
+    if calibration_file.is_file():
+        with calibration_file.open(newline="") as stream:
+            calibration_counts.update(row["regime"] for row in csv.DictReader(stream))
+    labels = {sample: rows[0]["regime"] for sample, rows in adaptive.items()}
+    return {"Synthetic distribution": compare_groups(labels, calibration_counts, adaptive, baselines, {})}
 
 
 def summarize(path):
@@ -96,11 +170,16 @@ def summarize(path):
     result = {"manifest": manifest, "modes": summaries, "guard": guard,
               "adaptive_speedup_vs_static_bf16_paired_bootstrap_95_interval": interval,
               "uncertainty_unit": uncertainty_unit}
+    strata = stratify_results(path, manifest, capture, modes, sample_means["static_bf16"], prompt_ids)
+    if strata:
+        result["strata"] = strata
     if capture:
         result["prompt_coverage"] = {
             split: {key: stats[key] for key in ("prompt_count", "window_count", "token_rows", "tokens_processed")}
             for split, stats in capture["splits"].items()
         }
+        if "distribution_cutoffs" in capture:
+            result["distribution_cutoffs"] = capture["distribution_cutoffs"]
     (path.parent / "summary.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
     lines = ["# Measured operator results", "", "Backend: `%s`; shape: `%s`." % (manifest["backend"], shape), "",
              "Preliminary VM measurements. Quantization quality is operator-level; no model perplexity or energy result is implied.", "",
@@ -131,6 +210,22 @@ def summarize(path):
             lines += [f"- {split.title()} used {stats['prompt_count']} prompts, {stats['window_count']} windows, "
                       f"and {stats['token_rows']} token rows from {stats['tokens_processed']} processed tokens."]
         lines += [""]
+    for dimension, groups in strata.items():
+        lines += [f"## {dimension}", "",
+                  "| Group | Calibration windows | Evaluation windows | Evaluation prompts | A8 calls | False-safe / unsafe | False-fallback / safe | Mean W4 error | BF16/adaptive speed ratio |",
+                  "|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+        for label, group in groups.items():
+            markdown_label = label.replace("|", "&#124;")
+            prompts = group["distinct_evaluation_prompts"]
+            error = group["mean_adaptive_error_w4"]
+            speedup = group["adaptive_speedup_vs_static_bf16"]
+            error_text = f"{error:.5g}" if error is not None else "—"
+            speedup_text = f"{speedup:.3f}" if speedup is not None else "—"
+            lines.append(f"| {markdown_label} | {group['calibration_windows']} | {group['evaluation_windows']} | "
+                         f"{prompts if prompts is not None else '—'} | {group['adaptive_a8_calls']}/{group['adaptive_calls']} | "
+                         f"{group['false_safe']}/{group['actual_unsafe']} | {group['false_fallback']}/{group['actual_safe']} | "
+                         f"{error_text} | {speedup_text} |")
+        lines.append("")
     memory_row = rows[-1]
     lines += ["- Packed weights + FP32 group scales: %s bytes (vector capacity: %s bytes)." % (memory_row["weight_bytes"], memory_row["weight_capacity_bytes"]),
               "- Metadata reservation estimate: %s bytes; allocator bookkeeping is covered only by measured RSS." % memory_row["metadata_bytes"],

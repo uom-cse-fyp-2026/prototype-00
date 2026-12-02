@@ -178,17 +178,17 @@ def main():
     bench.add_argument("--layer", type=int, choices=range(36), default=0, metavar="0-35")
     bench.add_argument("--projection", choices=("q_proj", "k_proj", "v_proj", "o_proj"), default="k_proj")
     bench.add_argument("--backend", choices=("mlir", "scalar"), default="mlir")
-    bench.add_argument("--batch", type=int, help="token rows per sample (default: 8 with prompts, 1 otherwise)")
+    bench.add_argument("--batch", type=int, default=8, help="activation rows per sample (default: 8)")
     bench.add_argument("--group", type=int, default=32)
     bench.add_argument("--seed", type=int, default=4533)
-    bench.add_argument("--calibration-samples", type=int, help="synthetic calibration samples (default: 16)")
-    bench.add_argument("--samples", type=int, help="synthetic evaluation samples (default: 4)")
+    bench.add_argument("--calibration-samples", type=int, help="synthetic calibration samples (default: 128)")
+    bench.add_argument("--samples", type=int, help="synthetic evaluation samples (default: 256)")
     bench.add_argument("--repeats", type=int, default=3)
     bench.add_argument("--warmup", type=int, default=1)
     bench.add_argument("--sampled", action="store_true")
     bench.add_argument("--prompts", nargs="?", const=PROMPT_SUITE, type=Path, metavar="JSONL",
                        help="capture real prefill activations using the bundled or specified prompt suite")
-    bench.add_argument("--windows-per-prompt", type=int, default=2)
+    bench.add_argument("--windows-per-prompt", type=int, default=3)
     bench.add_argument("--max-prompt-tokens", type=int, default=256)
     bench.add_argument("--threads", type=int, default=default_threads, help="CPU threads for prompt capture")
     args = parser.parse_args()
@@ -196,18 +196,18 @@ def main():
         if not args.prompt.strip() or args.max_new_tokens < 1 or args.threads < 1:
             generation.error("provide a nonempty prompt and positive token and thread counts")
     if args.command == "benchmark":
+        if args.seed < 0:
+            bench.error("--seed must be nonnegative")
         if args.prompts is not None:
             if args.samples is not None or args.calibration_samples is not None:
                 bench.error("prompt sample counts come from the suite and --windows-per-prompt")
-            args.batch = 8 if args.batch is None else args.batch
             if min(args.batch, args.threads, args.windows_per_prompt, args.max_prompt_tokens) < 1:
                 bench.error("batch, threads, window count, and prompt length must be positive")
             if args.batch * args.windows_per_prompt > args.max_prompt_tokens:
                 bench.error("prompt length must allow a full set of non-overlapping windows")
         else:
-            args.batch = 1 if args.batch is None else args.batch
-            args.calibration_samples = 16 if args.calibration_samples is None else args.calibration_samples
-            args.samples = 4 if args.samples is None else args.samples
+            args.calibration_samples = 128 if args.calibration_samples is None else args.calibration_samples
+            args.samples = 256 if args.samples is None else args.samples
     wants_torch = args.command == "generate" or (args.command == "benchmark" and args.prompts is not None)
     enter_model_environment(generation=wants_torch)
     if args.command == "fetch":

@@ -108,7 +108,10 @@ void write_manifest(const Options& o, const Policy* p, const std::string& kind, 
     << ",\n\"resident_bytes\":" << resident_bytes() << ",\"peak_resident_bytes\":" << peak_resident_bytes();
   if (o.calibration_inputs.empty()) {
     out << ",\n\"split_scheme\":\"SplitMix64(base XOR index XOR held_out_high_bit)\""
-        << ",\n\"scale_fit_calibration_indices\":\"100000..100015, typical inputs, at most 65536 magnitudes\"";
+        << ",\n\"scale_fit_calibration_indices\":\"100000..";
+    if (o.external_weights.empty()) out << "100015, typical inputs";
+    else out << 100000 + projection_scale_probes - 1 << ", spread across typical inputs";
+    out << ", at most 65536 magnitudes\"";
   } else {
     out << ",\n\"split_scheme\":\"caller-supplied calibration and evaluation files\""
         << ",\n\"scale_fit_calibration_indices\":\"all calibration windows, at most 65536 magnitudes\"";
