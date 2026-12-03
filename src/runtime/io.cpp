@@ -105,9 +105,19 @@ void write_manifest(const Options& o, const Policy* p, const std::string& kind, 
     << ",\"warmup\":" << o.warmup << ",\"repeats\":" << o.repeats << ",\"sampled_inspection\":" << (o.sampled ? "true" : "false")
     << ",\n\"configuration_hash\":" << generated::config_hash << ",\"error_budget\":" << generated::error_budget
     << ",\n\"relative_l2_epsilon\":" << generated::l2_epsilon
-    << ",\n\"split_scheme\":\"SplitMix64(base XOR index XOR held_out_high_bit)\""
-    << ",\n\"scale_fit_calibration_indices\":\"100000..100015, typical inputs, at most 65536 magnitudes\""
     << ",\n\"resident_bytes\":" << resident_bytes() << ",\"peak_resident_bytes\":" << peak_resident_bytes();
+  if (o.calibration_inputs.empty()) {
+    out << ",\n\"split_scheme\":\"SplitMix64(base XOR index XOR held_out_high_bit)\""
+        << ",\n\"scale_fit_calibration_indices\":\"100000..";
+    if (o.external_weights.empty()) out << "100015, typical inputs";
+    else out << 100000 + projection_scale_probes - 1 << ", spread across typical inputs";
+    out << ", at most 65536 magnitudes\"";
+  } else {
+    out << ",\n\"split_scheme\":\"caller-supplied calibration and evaluation files\""
+        << ",\n\"scale_fit_calibration_indices\":\"all calibration windows, at most 65536 magnitudes\"";
+  }
+  if (!o.external_weights.empty()) out << ",\n\"weight_source\":\"external_float32_le\",\n\"activations\":"
+    << json_quote(o.calibration_inputs.empty() ? "synthetic" : "external_float32_le");
   if (p) out << ",\n\"policy\":{\"id\":" << p->id << ",\"clip\":" << p->clip << ",\"scale\":" << p->scale
     << ",\"guard_enabled\":" << (p->guard_enabled ? "true" : "false") << ",\"max_abs_limit\":" << p->max_abs_limit
     << ",\"clipping_limit\":" << p->clipping_limit << ",\"bf16_us\":" << p->bf16_us << ",\"a8_us\":" << p->a8_us << "}";

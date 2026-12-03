@@ -6,6 +6,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <random>
 
@@ -25,6 +26,14 @@ double percentile(std::vector<double> v, double q) {
 const char* regime_for(std::size_t index) {
   static const char* regimes[] = {"normal", "outliers", "shifted", "mixed"};
   return regimes[index % 4];
+}
+std::string input_regime(const Options& o, std::size_t index) {
+  return o.calibration_inputs.empty() ? regime_for(index) : "external";
+}
+ExperimentInput synthetic_inputs(const Shape& shape) {
+  return [shape](std::size_t, const std::string& regime, std::uint64_t seed) {
+    return synthetic_input(shape, regime, seed);
+  };
 }
 void directory(const std::string& path) {
   std::filesystem::create_directories(path);
@@ -100,11 +109,9 @@ std::vector<float> synthetic_input(const Shape& s, const std::string& regime, st
 Policy calibrate(const Options& o) {
   check_options(o);
   const auto weights = quantize_weights(synthetic_weights(o.shape, o.seed), o.shape);
-  return calibrate_layer(o, weights, [&](const std::string& regime, std::uint64_t seed) {
-    return synthetic_input(o.shape, regime, seed);
-  });
+  return calibrate_layer(o, weights, synthetic_inputs(o.shape));
 }
-Policy calibrate_layer(const Options& o, const PackedWeights& weights, const CalibrationInput& input) {
+Policy calibrate_layer(const Options& o, const PackedWeights& weights, const ExperimentInput& input) {
   check_options(o);
   if (o.samples < generated::minimum_guard_accepts) throw std::invalid_argument("too few calibration samples");
   directory(o.output);
@@ -113,17 +120,22 @@ Policy calibrate_layer(const Options& o, const PackedWeights& weights, const Cal
   p.sampled = o.sampled && o.shape.inputs() > generated::sample_size;
   p.calibration_seed = o.seed; p.calibration_count = o.samples; p.environment_key = environment_key();
   std::vector<float> magnitudes;
-  // Scale fitting uses typical calibration inputs only, separate from held-out evaluation.
+  // Spread the magnitude budget across calibration windows for captured activations.
   const std::size_t cap = 65536;
-  for (std::size_t i = 0; i < 16 && magnitudes.size() < cap; ++i) {
-    const auto x = input("normal", split_seed(o.seed, false, 100000 + i));
-    const auto take = std::min(x.size(), cap - magnitudes.size());
+  const bool external = !o.calibration_inputs.empty();
+  const bool spread_budget = !o.external_weights.empty();
+  const auto synthetic_scale_count = spread_budget ? projection_scale_probes : 16;
+  const auto scale_count = external ? o.samples : synthetic_scale_count;
+  for (std::size_t i = 0; i < scale_count && magnitudes.size() < cap; ++i) {
+    const auto x = input(i, input_regime(o, 0), split_seed(o.seed, false, 100000 + i));
+    const auto budget = spread_budget ? cap / scale_count + (i < cap % scale_count) : cap - magnitudes.size();
+    const auto take = std::min(x.size(), budget);
     for (std::size_t j = 0; j < take; ++j) magnitudes.push_back(std::abs(x[j * x.size() / take]));
   }
   std::sort(magnitudes.begin(), magnitudes.end());
   const auto qi = static_cast<std::size_t>(std::ceil(magnitudes.size() * generated::activation_quantile)) - 1;
   p.clip = std::max(magnitudes[qi], 1e-6f); p.scale = p.clip / 127;
-  auto warm_input = input("normal", split_seed(o.seed, false, 200000));
+  auto warm_input = input(0, input_regime(o, 0), split_seed(o.seed, false, 200000));
   for (std::size_t i = 0; i < o.warmup; ++i) for (auto v : {Variant::Bf16, Variant::A8})
     consume(forced(warm_input, weights, o.shape, v, p.scale, o.backend).output);
   std::ofstream csv(o.output + "/calibration.csv");
@@ -137,7 +149,8 @@ Policy calibrate_layer(const Options& o, const PackedWeights& weights, const Cal
   std::vector<double> bf16_times, a8_times, inspector_times;
   for (std::size_t i = 0; i < o.samples; ++i) {
     const auto seed = split_seed(o.seed, false, i);
-    const auto x = input(regime_for(i), seed);
+    const auto regime = input_regime(o, i);
+    const auto x = input(i, regime, seed);
     const auto reference = w4_reference(x, weights, o.shape);
     const auto start = Clock::now();
     auto d = inspect(x, o.shape, p.clip, o.sampled);
@@ -154,7 +167,7 @@ Policy calibrate_layer(const Options& o, const PackedWeights& weights, const Cal
       consume(r.output);
     }
     rows.push_back({d, errors[1], errors[0]});
-    csv << i << ',' << seed << ',' << regime_for(i) << ',' << d.max_abs << ',' << d.mean_abs << ',' << d.percentile99
+    csv << i << ',' << seed << ',' << regime << ',' << d.max_abs << ',' << d.mean_abs << ',' << d.percentile99
       << ',' << d.clipping_fraction << ',' << d.outlier_fraction << ',' << d.observed << ',' << inspect_us << ',' << errors[0] << ',' << errors[1] << '\n';
     if ((i + 1) % 16 == 0 || i + 1 == o.samples) std::cout << "Calibrated input " << i + 1 << '/' << o.samples << '\n';
   }
@@ -211,10 +224,9 @@ void demonstrate(const Options& o) {
   const auto c = executor.counters();
   std::cout << "cache_hits=" << c.hits << " misses=" << c.misses << " invalidations=" << c.invalidations << " fallbacks=" << c.fallbacks << '\n';
 }
-void benchmark(const Options& o) {
-  check_options(o); directory(o.output);
-  const auto p = load_policy(o.policy); require_matching(o, p);
-  const auto original = synthetic_weights(o.shape, o.seed); const auto w = quantize_weights(original, o.shape);
+namespace {
+void benchmark_weights(const Options& o, const Policy& p, const std::vector<float>& original,
+                       const PackedWeights& w, const ExperimentInput& input) {
   std::ofstream csv(o.output + "/benchmark.csv");
   if (!csv) throw std::runtime_error("cannot write benchmark.csv");
   csv << "sample,repeat,seed,regime,mode,selected,cache_hit,cache_miss,invalidations,fallback,total_us,preparation_us,kernel_us,inspector_us,validity_us,decision_us,dispatch_us,error_w4,error_fp32,actual_a8_safe,guard_accept,max_abs,clipping_fraction,inspected_bytes,weight_bytes,weight_capacity_bytes,metadata_bytes,resident_bytes,peak_resident_bytes\n";
@@ -225,7 +237,8 @@ void benchmark(const Options& o) {
   std::size_t safe_count = 0, unsafe_count = 0, false_safe = 0, false_fallback = 0, accepted_count = 0;
   for (std::size_t i = 0; i < o.samples; ++i) {
     const auto seed = split_seed(o.seed, true, i);
-    const auto x = synthetic_input(o.shape, regime_for(i), seed);
+    const auto regime = input_regime(o, i);
+    const auto x = input(i, regime, seed);
     // Held-out labels are evaluation data only. No policy mutation occurs here.
     const auto full_reference = fp32_reference(x, original, o.shape);
     const auto reference = w4_reference(x, w, o.shape);
@@ -260,7 +273,7 @@ void benchmark(const Options& o) {
       latencies[mode].push_back(r.total_us);
       const auto error = relative_l2(r.output, reference), full_error = relative_l2(r.output, full_reference);
       consume(r.output); // observable consumption outside the timed interval
-      csv << i << ',' << rep << ',' << seed << ',' << regime_for(i) << ',' << modes[mode] << ','
+      csv << i << ',' << rep << ',' << seed << ',' << regime << ',' << modes[mode] << ','
         << (mode == 0 ? "fp32" : name(r.plan.variant)) << ',' << r.cache_hit << ',' << (mode >= 3 && !r.cache_hit)
         << ',' << invalidations << ',' << r.fallback << ',' << r.total_us << ',' << r.preparation_us << ',' << r.kernel_us
         << ',' << r.inspector_us << ',' << r.validity_us << ',' << r.decision_us << ',' << r.dispatch_us
@@ -289,6 +302,71 @@ void benchmark(const Options& o) {
   std::cout << "False-safe=" << false_safe << '/' << unsafe_count << " unsafe; false-fallback=" << false_fallback << '/' << safe_count
     << " safe; packed+scales=" << w.bytes() << " bytes; checksum=" << observed_checksum << "\nSaved " << o.output << "/benchmark.csv\n";
 }
+
+std::ifstream open_float32(const std::string& path, std::size_t count, const char* description) {
+  static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559, "IEEE binary32 required");
+  const std::uint16_t one = 1;
+  if (*reinterpret_cast<const unsigned char*>(&one) != 1)
+    throw std::runtime_error("external float32 data requires a little-endian host");
+
+  const auto bytes = product(count, sizeof(float));
+  std::ifstream input(path, std::ios::binary | std::ios::ate);
+  if (!input || input.tellg() != static_cast<std::streamoff>(bytes))
+    throw std::invalid_argument(std::string(description) + " must contain exactly " + std::to_string(bytes) + " bytes: " + path);
+  return input;
+}
+
+std::vector<float> read_float32(std::ifstream& input, std::size_t count, std::size_t index = 0) {
+  const auto bytes = product(count, sizeof(float));
+  std::vector<float> values(count);
+  input.seekg(static_cast<std::streamoff>(product(index, bytes)));
+  if (!input.read(reinterpret_cast<char*>(values.data()), static_cast<std::streamsize>(bytes)))
+    throw std::runtime_error("cannot read complete external float32 record");
+  if (!std::all_of(values.begin(), values.end(), [](float value) { return std::isfinite(value); }))
+    throw std::invalid_argument("external float32 data must be finite");
+  return values;
+}
+}
+
+void benchmark(const Options& o) {
+  check_options(o); directory(o.output);
+  const auto p = load_policy(o.policy); require_matching(o, p);
+  const auto original = synthetic_weights(o.shape, o.seed); const auto w = quantize_weights(original, o.shape);
+  benchmark_weights(o, p, original, w, synthetic_inputs(o.shape));
+}
+
+void run_projection_experiment(Options o, std::size_t evaluation_samples) {
+  check_options(o);
+  if (o.external_weights.empty()) throw std::invalid_argument("projection-bench requires --weights FILE");
+  if (o.samples < generated::minimum_guard_accepts || !evaluation_samples || evaluation_samples > 4096)
+    throw std::invalid_argument("too few calibration samples or evaluation samples outside [1,4096]");
+  const auto external = !o.calibration_inputs.empty();
+  if (external != !o.evaluation_inputs.empty())
+    throw std::invalid_argument("supply both --calibration-inputs and --evaluation-inputs");
+  const auto weight_count = product(o.shape.input, o.shape.output);
+  auto weight_file = open_float32(o.external_weights, weight_count, "projection weights");
+  const auto original = read_float32(weight_file, weight_count);
+  const auto weights = quantize_weights(original, o.shape);
+  auto calibration = synthetic_inputs(o.shape);
+  auto evaluation = calibration;
+  std::ifstream cal_file, eval_file;
+  const auto input_count = o.shape.inputs();
+  if (external) {
+    cal_file = open_float32(o.calibration_inputs, product(o.samples, input_count), "calibration activations");
+    eval_file = open_float32(o.evaluation_inputs, product(evaluation_samples, input_count), "held-out activations");
+    if (std::filesystem::equivalent(o.calibration_inputs, o.evaluation_inputs))
+      throw std::invalid_argument("calibration and held-out activations must be different files");
+    calibration = [&](std::size_t index, const std::string&, std::uint64_t) { return read_float32(cal_file, input_count, index); };
+    evaluation = [&](std::size_t index, const std::string&, std::uint64_t) { return read_float32(eval_file, input_count, index); };
+  }
+  if (!std::filesystem::create_directories(o.output))
+    throw std::invalid_argument("projection-bench requires a new results directory: " + o.output);
+  o.policy = (std::filesystem::path(o.output) / "policy.nm").string();
+  const auto policy = calibrate_layer(o, weights, calibration);
+  o.samples = evaluation_samples;
+  benchmark_weights(o, policy, original, weights, evaluation);
+}
+
 void projection(const Options& o) {
   check_options(o);
   const auto original = synthetic_weights(o.shape, o.seed); const auto w = quantize_weights(original, o.shape);

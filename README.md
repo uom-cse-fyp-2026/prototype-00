@@ -149,6 +149,147 @@ its W4 reference. Final output error is measured separately. Synthetic
 evaluation characterizes this small model on these inputs. Transformer graphs,
 tokenization, and task accuracy are outside this workflow.
 
+### Run Qwen3-8B on the Ubuntu VM
+
+The `qwen3-8b` preset downloads a pinned [Qwen3-8B checkpoint][qwen-checkpoint]
+into `.deps/huggingface/hub`. The checkpoint is about 16.4 GB. Allow at least
+20 GiB of additional disk space for the checkpoint and model dependencies,
+plus space for the compiler build on a fresh VM. For full generation, plan
+for at least 24 GiB of available RAM at BF16 with a short prompt and output.
+The `--dtype float32` option requires roughly twice the weight memory. The
+native projection benchmark only loads the selected tensor into memory.
+
+From the repository root, start a detached job after installing the VM
+prerequisites listed above. This command also works on a fresh clone.
+
+```bash
+just qwen-setup
+just status
+```
+
+On a fresh clone, the job installs project Python and starts the download
+alongside the LLVM/MLIR toolchain setup. It then builds the prototype with
+the new toolchain. On an existing checkout with the toolchain ready, it
+downloads alongside prototype compilation. A combined job succeeds once
+the build and the checkpoint are ready.
+
+The downloader fetches files directly from Hugging Face with five file
+workers by default, enough to fetch the five weight shards in parallel when
+they are pending. Set `NM_MODEL_DOWNLOAD_WORKERS` to tune file concurrency
+independently of compiler jobs. For example:
+
+```bash
+JOBS=8 LINK_JOBS=2 NM_MODEL_DOWNLOAD_WORKERS=5 just qwen-setup
+```
+
+Use `just logs` to follow progress. Repeating `just qwen-setup` reuses a
+completed toolchain and cached files. To retry only the model download after
+project Python is ready, use `just background model-fetch qwen3-8b`. The
+`--model qwen3-8b` option also works with `just background build` or
+`just setup-bg` when running those steps individually.
+
+After the build succeeds, run either command from the repository root.
+
+```bash
+just qwen-generate --prompt 'Explain activation quantization in one sentence.' --max-new-tokens 32
+just background qwen-bench --layer 0 --projection k_proj --results results/qwen3-8b-layer0-k
+```
+
+`qwen-generate` is the full-model CPU baseline and installs its own pinned CPU
+PyTorch and Transformers dependencies on the first run. It then loads the
+cached snapshot locally. By default, `qwen-bench` measures one attention
+projection with real checkpoint weights and synthetic activations. It writes
+`benchmark.csv`, `policy.nm`, and `checkpoint.json`. Use a fresh results
+directory for each benchmark.
+
+#### Benchmark with controlled synthetic inputs
+
+The synthetic workload has 128 calibration and 256 held-out windows, with
+32 calibration and 64 held-out windows in each of four regimes. The regimes
+are standard normal inputs, sparse outliers, a higher input scale, and a
+mixture of scales. The activation scale also uses 32 separate normal probes.
+Both synthetic and text modes default to eight activation rows per window.
+
+```bash
+just background qwen-bench --layer 0 --projection k_proj --results results/qwen3-8b-synthetic
+```
+
+Use `--calibration-samples` and `--samples` to change the synthetic counts.
+Multiples of four keep the regimes balanced. After the job succeeds, run
+`just summarize results/qwen3-8b-synthetic` for the per-regime breakdown.
+
+#### Benchmark with text prompts
+
+Use `--prompts` to run the bundled prompt suite through Qwen's BF16 prefill
+and capture the inputs at the selected attention projection. The native
+benchmark fits its policy on the calibration captures and evaluates the
+frozen policy on captures from different prompts.
+
+```bash
+just background qwen-bench --prompts --layer 0 --projection k_proj --results results/qwen3-8b-prompts
+just status
+```
+
+After the job succeeds, run `just summarize results/qwen3-8b-prompts`.
+
+| Split | Distinct prompts | Eight-token windows | Token activation rows |
+| --- | ---: | ---: | ---: |
+| Calibration | 72 | 216 | 1,728 |
+| Held-out evaluation | 108 | 324 | 2,592 |
+
+The [bundled suite](examples/qwen_prompts.jsonl) covers nine categories and
+contains 180 prompts ranging from 30 to 210 Qwen tokens. Each category contains
+eight calibration and twelve held-out prompts. Every prompt provides three
+non-overlapping windows. The experiment shuffles prompt order using `--seed`
+while preserving the splits.
+On Qwen3-8B, each token row contains 4,096 values at the default key
+projection, so the default operator call uses an
+`8 × 4096` activation matrix. `checkpoint.json` records the prompt IDs, token
+lengths, window positions, and hashes. The latency interval resamples whole
+prompts, while the guard metrics count windows.
+
+The summary groups results by prompt category, token length, and measured
+activation distribution. The distribution labels use calibration-only
+percentiles. Windows with a peak-to-RMS ratio above P80 are outlier-dominated.
+Next, windows with unusually uneven token-row RMS are mixed-scale. Their
+score is `(P90 - P10) / (P90 + P10)` across token rows, compared against the
+calibration P80 for that score. For the remaining windows, RMS above P80 is
+high-scale, RMS below P20 is low-scale, and other windows are typical. The
+summary reports coverage, A8 selections, guard errors, W4-relative error,
+and latency by group.
+Windows from the same prompt can fall in different activation groups.
+The labels describe the workload and never enter the runtime dispatch policy.
+
+For a larger or domain-specific workload, pass `--prompts path/to/prompts.jsonl`.
+Each JSONL record takes `id`, `split` (`calibration` or `evaluation`), `category`,
+and `text`. `--batch` controls tokens per window, `--windows-per-prompt` controls
+the number of windows taken, and `--max-prompt-tokens` controls truncation. Each
+prompt must still contain at least `batch × windows-per-prompt` tokens after
+truncation. The benchmark measures projection error and dispatch on prefill
+activations.
+
+#### Replay paired prompt stress cases
+
+```bash
+just background qwen-bench --prompts --prompt-stress --layer 0 --projection k_proj \
+  --results results/qwen3-8b-paired-stress
+```
+
+The policy is fitted on the 216 clean calibration windows. For each of the
+324 held-out source windows, the experiment replays the clean activation,
+a sparse-spike variant, and a mixed-scale variant with that same frozen policy.
+The default suite produces **972 held-out replays** from **108 held-out prompts**.
+
+- Sparse spikes raise about 0.5% of entries to at least 40 times the clean
+  window RMS, preserving their signs.
+- Mixed scales multiply two of the default eight token rows by 6 and the
+  other six by 0.5. Selected entries and rows are seeded and reproducible.
+
+After the job succeeds, run `just summarize results/qwen3-8b-paired-stress`.
+The summary shows each condition and paired changes from the same clean
+window, including A8 safety transitions, guard decisions, error, and latency.
+Natural distribution, topic, and length tables use the clean windows.
+
 Default managed runs save their console log and actual exit code in
 `results/jobs/<job-id>/`. Full experiments put measurements in its `experiment/`
 subdirectory: raw calibration/benchmark CSVs, frozen policy, guard metrics,
@@ -181,9 +322,9 @@ original FP32 weights (combined error). BF16 fallback retains W4 weight error.
 Cheap statistics do not certify per-input quality, and sampling can miss rare
 outliers. Report false-safe and false-fallback rates on held-out inputs.
 
-There is no promised speedup, full LLM inference, KV-cache adaptation, global
-MDE controller, runtime JIT or model-quality claim. The NVIDIA GPU is detected
-for provenance but is not required by this CPU prototype.
+The native runtime evaluates linear operators and small sequential models. The
+Qwen CPU baseline uses Transformers for token generation. The project detects
+the NVIDIA GPU for provenance and runs its experiments on CPU.
 
 Details: [Ubuntu setup and disconnect/reconnect](docs/UBUNTU_20_04.md),
 [architecture](docs/ARCHITECTURE.md), [numerical semantics](docs/NUMERICS.md),
@@ -193,3 +334,4 @@ Details: [Ubuntu setup and disconnect/reconnect](docs/UBUNTU_20_04.md),
 [summary]: results/jobs/20261117T173353858666Z-all/experiment/summary.md
 [benchmark]: results/jobs/20261117T173353858666Z-all/experiment/benchmark.csv
 [log]: results/jobs/20261117T173353858666Z-all/experiment/run.log
+[qwen-checkpoint]: https://huggingface.co/Qwen/Qwen3-8B/tree/b968826d9c46dd6066d109eabc6255188de91218

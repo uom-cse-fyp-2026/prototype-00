@@ -1,7 +1,9 @@
 """Exercise model loading, calibration, evaluation and inference through the CLI."""
 
 import csv
+import json
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -78,7 +80,34 @@ def check_workflow(binary, examples, work):
     assert not bad_run.exists()
 
 
+def check_projection_inputs(binary, work):
+    weights = work / "weights.f32"
+    calibration = work / "calibration.f32"
+    evaluation = work / "evaluation.f32"
+    # Eight samples per split, two rows per sample, and two values per row.
+    weights.write_bytes(struct.pack("<4f", 1, 0, 0, 1))
+    calibration.write_bytes(struct.pack("<32f", *([0.5] * 32)))
+    evaluation.write_bytes(struct.pack("<32f", *([99.0] * 32)))
+    options = ["projection-bench", "--backend", "scalar", "--weights", weights, "--input", 2,
+               "--output", 2, "--batch", 2, "--samples", 8, "--evaluation-samples", 8,
+               "--repeats", 1, "--warmup", 0, "--calibration-inputs", calibration]
+    results = work / "external-projection"
+    run(binary, *options, "--evaluation-inputs", evaluation, "--results", results)
+    cal = read_csv(results / "calibration.csv")
+    held_out = read_csv(results / "benchmark.csv")
+    assert len(cal) == 8 and all(float(row["max_abs"]) == 0.5 for row in cal)
+    assert len(held_out) == 8 * 5 and all(float(row["max_abs"]) == 99.0 for row in held_out)
+    manifest = json.loads((results / "benchmark_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["activations"] == "external_float32_le" and manifest["policy"]["clip"] == 0.5
+    run(binary, *options, "--evaluation-inputs", calibration, "--results", work / "same-split",
+        error="must be different files")
+    evaluation.write_bytes(b"short")
+    run(binary, *options, "--evaluation-inputs", evaluation, "--results", work / "short-split",
+        error="held-out activations must contain exactly 128 bytes")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="nm-model-test-") as directory:
         check_workflow(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), Path(directory))
+        check_projection_inputs(Path(sys.argv[1]).resolve(), Path(directory))
     print("Model workflow passed")
