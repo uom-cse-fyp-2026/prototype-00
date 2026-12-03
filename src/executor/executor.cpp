@@ -2,7 +2,6 @@
 #include "neurominds/kernels.hpp"
 #include "nm_config.hpp"
 #include <cmath>
-#include <utility>
 
 namespace nm {
 namespace {
@@ -21,15 +20,8 @@ Plan make_plan(const PlanKey& key, Variant variant) {
 
 }  // namespace
 
-void evaluate_unified(const InspectionContext& context, InspectionResult& result) {
-  result.supported = supports_a8(context, result.descriptor, generated::config_hash, generated::a8_approved);
-  result.risk_ok = context.guard_disabled || risk_accepts(result.descriptor, context.policy);
-  result.faster = cost_accepts(result.descriptor, context.policy, result.inspector_us);
-}
-
 // One Executor owns mutable cache/counters; use it from one thread at a time.
-Executor::Executor(std::size_t capacity, std::shared_ptr<const RootInspector> inspector)
-    : inspector_(std::move(inspector)), cache_(capacity) {}
+Executor::Executor(std::size_t capacity) : cache_(capacity) {}
 
 // Final dispatch layer. Direct callers must provide a fresh descriptor for this input.
 // The plan is copied so fallback can repair it locally without changing the caller's copy.
@@ -123,11 +115,8 @@ Invocation Executor::adaptive(const std::vector<float>& input, const PackedWeigh
 
   // 1. Inspect every invocation. A coarse cache bucket cannot certify the current input's risk.
   const auto inspection_start = Clock::now();
-  const InspectionContext context{input, shape, policy, backend, sampled, guard_disabled};
-  InspectionResult inspection;
-  inspection.descriptor = inspector_ ? inspector_->describe(context) : inspect(input, shape, policy.clip, sampled);
-  inspection.inspector_us = elapsed_us(inspection_start);
-  const auto& descriptor = inspection.descriptor;
+  const auto descriptor = inspect(input, shape, policy.clip, sampled);
+  const double inspector_us = elapsed_us(inspection_start);
 
   // 2. Invalidate old config/policy entries and look up a candidate plan.
   const auto cache_start = Clock::now();
@@ -139,11 +128,16 @@ Invocation Executor::adaptive(const std::vector<float>& input, const PackedWeigh
 
   // 3. Make a fresh decision even on a hit: A8 needs support, low predicted risk AND cost benefit.
   const auto decision_start = Clock::now();
-  if (inspector_) inspector_->evaluate(context, inspection);
-  else evaluate_unified(context, inspection);
-  const bool supported = inspection.supported;
-  const bool risk_ok = inspection.risk_ok;
-  const bool faster = inspection.faster;
+  const bool supported =
+      policy.shape == shape &&
+      policy.backend == backend &&
+      policy.config_hash == generated::config_hash &&
+      policy.sampled == descriptor.sampled &&
+      policy.id != 0 &&
+      generated::a8_approved;
+
+  const bool risk_ok = guard_disabled || risk_accepts(descriptor, policy);
+  const bool faster = cost_accepts(descriptor, policy, inspector_us);
 
   Variant selected_variant = Variant::Bf16;
   if (supported && risk_ok && faster) {
@@ -164,7 +158,7 @@ Invocation Executor::adaptive(const std::vector<float>& input, const PackedWeigh
   // 5. Final execution performs its own validity/risk checks before numerical dispatch.
   auto result = execute(input, weights, shape, policy, backend, plan, descriptor, guard_disabled);
   result.cache_hit = cache_hit;  // A candidate hit may still lead to a changed choice or fallback.
-  result.inspector_us = inspection.inspector_us;
+  result.inspector_us = inspector_us;
   result.validity_us += cache_us;
   result.decision_us = decision_us;
 

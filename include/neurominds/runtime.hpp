@@ -1,5 +1,5 @@
 #pragma once
-#include "hierarchical_inspector.hpp"
+#include "inspector.hpp"
 #include <deque>
 
 namespace nm {
@@ -26,7 +26,7 @@ class PlanCache {
 // Stateful runtime for one thread, assuming immutable calibrated policy/weight contents.
 class Executor {
  public:
-  explicit Executor(std::size_t capacity = 16, std::shared_ptr<const RootInspector> inspector = {});
+  explicit Executor(std::size_t capacity = 16);
 
   // Normal path: inspect -> lookup -> decide -> update plan -> validate/execute -> report.
   // guard_disabled is an evaluation ablation, not a bypass of cost or tensor validation.
@@ -45,7 +45,6 @@ class Executor {
   }
 
  private:
-  std::shared_ptr<const RootInspector> inspector_;
   PlanCache cache_;
   Counters counters_;
 };

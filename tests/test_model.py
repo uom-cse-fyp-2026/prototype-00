@@ -25,22 +25,19 @@ def read_csv(path):
         return list(csv.DictReader(stream))
 
 
-def check_workflow(binary, examples, work, inspector):
+def check_workflow(binary, examples, work):
     model = examples / "tiny_mlp.txt"
     inputs = examples / "tiny_mlp_input.txt"
-    results = work / f"model-run-{inspector}"
-    inspector_options = ["--inspector", inspector] if inspector != "unified" else []
+    results = work / "model-run"
     run(binary, "model-run", "--backend", "scalar", "--model", model, "--results", results,
-        "--samples", 16, "--evaluation-samples", 4, "--repeats", 2, "--warmup", 1, *inspector_options)
+        "--samples", 16, "--evaluation-samples", 4, "--repeats", 2, "--warmup", 0)
 
     benchmark = read_csv(results / "model_benchmark.csv")
     assert len(benchmark) == 4 * 2 * 4
     assert {row["mode"] for row in benchmark} == {"fp32", "static_bf16", "static_a8", "adaptive"}
-    assert {row["inspector_mode"] for row in benchmark} == {inspector}
     assert all(float(row["error_fp32"]) == 0 for row in benchmark if row["mode"] == "fp32")
     decisions = read_csv(results / "model_decisions.csv")
     assert len(decisions) == 4 * 2 * 2
-    assert all(call["cache_hit"] == "0" for call in decisions if call["sample"] == call["repeat"] == "0")
     for row in benchmark:
         if row["mode"] == "adaptive":
             calls = [call for call in decisions if (call["sample"], call["repeat"]) ==
@@ -50,19 +47,12 @@ def check_workflow(binary, examples, work, inspector):
     for layer in (0, 1):
         assert len(read_csv(results / f"layer-{layer}" / "calibration.csv")) == 16
 
-    result = run(binary, "model-infer", "--results", results, "--input-file", inputs, *inspector_options)
+    result = run(binary, "model-infer", "--results", results, "--input-file", inputs)
     actual = list(map(float, result.stdout.split()))
     # Hand-computed first layer after ReLU is [2, 3, 0]. The final affine
     # layer then gives [2.5, -6.5], allowing for W4 and chosen activation rounding.
     assert len(actual) == 2 and all(abs(a - b) < 0.25 for a, b in zip(actual, [2.5, -6.5])), actual
     assert "layer 0 w4_" in result.stderr and "layer 1 w4_" in result.stderr
-    if inspector == "unified":
-        eager = run(binary, "model-infer", "--results", results, "--input-file", inputs,
-                    "--inspector", "hierarchical_eager")
-        eager_values = list(map(float, eager.stdout.split()))
-        assert len(eager_values) == 2 and all(abs(a - b) < 0.25 for a, b in zip(eager_values, [2.5, -6.5]))
-    run(binary, "model-infer", "--results", results, "--input-file", inputs,
-        "--inspector", "other", error="inspector must be unified or hierarchical_eager")
 
     wrong_input = work / "wrong.txt"
     wrong_input.write_text("2 1 0 1 5\n", encoding="ascii")
@@ -109,16 +99,6 @@ def check_projection_inputs(binary, work):
     assert len(held_out) == 8 * 5 and all(float(row["max_abs"]) == 99.0 for row in held_out)
     manifest = json.loads((results / "benchmark_manifest.json").read_text(encoding="utf-8"))
     assert manifest["activations"] == "external_float32_le" and manifest["policy"]["clip"] == 0.5
-    assert manifest["inspector_mode"] == "unified"
-    eager_results = work / "external-projection-eager"
-    run(binary, *options, "--evaluation-inputs", evaluation, "--results", eager_results,
-        "--inspector", "hierarchical_eager")
-    manifest = json.loads((eager_results / "benchmark_manifest.json").read_text(encoding="utf-8"))
-    assert manifest["inspector_mode"] == "hierarchical_eager"
-    eager_rows = read_csv(eager_results / "benchmark.csv")
-    assert len(eager_rows) == len(held_out)
-    assert all(row["selected"] == "w4_bf16" and row["fallback"] == "1"
-               for row in eager_rows if row["mode"] == "adaptive")
     run(binary, *options, "--evaluation-inputs", calibration, "--results", work / "same-split",
         error="must be different files")
     evaluation.write_bytes(b"short")
@@ -126,25 +106,8 @@ def check_projection_inputs(binary, work):
         error="held-out activations must contain exactly 128 bytes")
 
 
-def check_native_benchmark(binary, work):
-    policy = work / "policy.nm"
-    options = ["--backend", "scalar", "--input", 4, "--output", 2, "--group", 2,
-               "--policy", policy, "--repeats", 1, "--warmup", 0]
-    run(binary, "calibrate", *options, "--samples", 8, "--results", work / "native-calibration")
-    results = work / "native-benchmark-eager"
-    run(binary, "bench", *options, "--samples", 4, "--results", results, "--inspector", "hierarchical_eager")
-    manifest = json.loads((results / "benchmark_manifest.json").read_text(encoding="utf-8"))
-    assert manifest["inspector_mode"] == "hierarchical_eager"
-
-
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="nm-model-test-") as directory:
-        binary, examples = (Path(value).resolve() for value in sys.argv[1:3])
-        root = Path(directory)
-        for inspector in ("unified", "hierarchical_eager"):
-            work = root / inspector
-            work.mkdir()
-            check_workflow(binary, examples, work, inspector)
-        check_projection_inputs(binary, root)
-        check_native_benchmark(binary, root)
+        check_workflow(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), Path(directory))
+        check_projection_inputs(Path(sys.argv[1]).resolve(), Path(directory))
     print("Model workflow passed")

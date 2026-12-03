@@ -22,7 +22,6 @@ void help() {
     "  [--calibration-inputs F32_FILE --evaluation-inputs F32_FILE]\n"
     "neurominds_demo model-run --model FILE --results NEW_DIR [--batch N --group G --samples N --evaluation-samples N]\n"
     "neurominds_demo model-infer --results RUN_DIR --input-file FILE\n"
-    "Adaptive commands accept --inspector unified|hierarchical_eager (default: unified).\n"
     "Use ./nm test for automated CTest coverage and ./nm all for the VM workflow.\n";
 }
 }
@@ -38,8 +37,6 @@ int main(int argc, char** argv) {
     const bool model_run = command == "model-run";
     const bool model_infer = command == "model-infer";
     const bool projection_bench = command == "projection-bench";
-    const bool adaptive_command = model_run || model_infer || projection_bench ||
-                                  command == "run" || command == "demo" || command == "bench";
     if (model_run || model_infer) options.output = "results/model-run";
     if (projection_bench) options.output = "results/projection-run";
     for (int i = 2; i < argc; ++i) {
@@ -48,7 +45,7 @@ int main(int argc, char** argv) {
       if (arg == "--help") { help(); return 0; }
       if (i + 1 == argc) throw std::invalid_argument("missing option value: " + arg);
       const std::string value = argv[++i];
-      if (model_infer && arg != "--results" && arg != "--input-file" && arg != "--inspector")
+      if (model_infer && arg != "--results" && arg != "--input-file")
         throw std::invalid_argument("model-infer reads execution settings from its saved policies: " + arg);
       if (model_run && (arg == "--input" || arg == "--output" || arg == "--policy" ||
                         arg == "--regime" || arg == "--variant"))
@@ -67,11 +64,6 @@ int main(int argc, char** argv) {
       else if (arg == "--policy") options.policy = value;
       else if (arg == "--regime") options.regime = value;
       else if (arg == "--variant") options.variant = value;
-      else if (arg == "--inspector" && adaptive_command) {
-        if (value == "unified") options.inspector_mode = nm::InspectorMode::Unified;
-        else if (value == "hierarchical_eager") options.inspector_mode = nm::InspectorMode::HierarchicalEager;
-        else throw std::invalid_argument("inspector must be unified or hierarchical_eager");
-      }
       else if (model_run && arg == "--model") model_options.model_path = value;
       else if (projection_bench && arg == "--weights") options.external_weights = value;
       else if (projection_bench && arg == "--calibration-inputs") options.calibration_inputs = value;

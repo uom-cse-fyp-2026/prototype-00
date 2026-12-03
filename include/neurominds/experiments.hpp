@@ -11,7 +11,6 @@ struct Options {
   bool sampled = false;
   std::string output = "results", policy = "results/policy.nm", regime = "normal", variant = "adaptive";
   std::string external_weights, calibration_inputs, evaluation_inputs;
-  InspectorMode inspector_mode = InspectorMode::Unified;
 };
 struct CalibrationRow {
   Descriptor descriptor;

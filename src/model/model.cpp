@@ -31,15 +31,6 @@ struct Layer {
 
 using Model = std::vector<Layer>;
 
-std::vector<Executor> make_layer_executors(std::size_t count, const std::shared_ptr<const RootInspector>& inspector) {
-  std::vector<Executor> executors;
-  executors.reserve(count);
-  for (std::size_t index = 0; index < count; ++index) {
-    executors.emplace_back(generated::cache_capacity, inspector);
-  }
-  return executors;
-}
-
 enum class Mode { Fp32, Bf16, A8, Adaptive };
 constexpr std::array<Mode, 4> modes{Mode::Fp32, Mode::Bf16, Mode::A8, Mode::Adaptive};
 constexpr std::array<const char*, 4> mode_names{"fp32", "static_bf16", "static_a8", "adaptive"};
@@ -215,14 +206,13 @@ void evaluate_model(const Model& model, const ModelOptions& options, const fs::p
   std::ofstream measurements(run / "model_benchmark.csv");
   std::ofstream decisions(run / "model_decisions.csv");
   if (!measurements || !decisions) throw std::runtime_error("cannot open model benchmark files");
-  measurements << "sample,repeat,seed,regime,mode,total_us,error_fp32,a8_layers,fallback_layers,cache_hits,inspector_us,inspector_mode\n";
+  measurements << "sample,repeat,seed,regime,mode,total_us,error_fp32,a8_layers,fallback_layers,cache_hits,inspector_us\n";
   decisions << "sample,repeat,regime,layer,selected,cache_hit,fallback,inspector_us,reason\n";
   measurements << std::setprecision(17);
   decisions << std::setprecision(17);
 
-  auto inspector = InspectorFactory::create(execution.inspector_mode, OperatorKind::Linear, execution.backend);
-  auto executors = make_layer_executors(model.size(), inspector);
-  auto warmup_executors = make_layer_executors(model.size(), inspector);
+  std::vector<Executor> executors(model.size(), Executor(generated::cache_capacity));
+  std::vector<Executor> warmup_executors = executors;
   std::vector<LayerTrace> traces(model.size());
   std::array<double, modes.size()> total_us{};
   std::array<double, modes.size()> error_sum{};
@@ -271,8 +261,7 @@ void evaluate_model(const Model& model, const ModelOptions& options, const fs::p
         }
         measurements << sample << ',' << repeat << ',' << seed << ',' << regime << ','
                      << mode_names[mode_index] << ',' << duration << ',' << error << ','
-                     << a8_layers << ',' << fallback_layers << ',' << cache_hits << ',' << inspector_us
-                     << ',' << name(execution.inspector_mode) << '\n';
+                     << a8_layers << ',' << fallback_layers << ',' << cache_hits << ',' << inspector_us << '\n';
       }
     }
   }
@@ -354,8 +343,7 @@ void infer_model(const ModelOptions& options) {
   auto input = read_values(stream, model.front().shape.inputs(), "model input values");
   require_end(stream, "unexpected values after complete model input");
 
-  auto inspector = InspectorFactory::create(options.execution.inspector_mode, OperatorKind::Linear, first_policy.backend);
-  auto executors = make_layer_executors(model.size(), inspector);
+  std::vector<Executor> executors(model.size(), Executor(generated::cache_capacity));
   std::vector<LayerTrace> traces(model.size());
   const auto output = forward(model, input, Mode::Adaptive, executors, traces);
   for (std::size_t index = 0; index < traces.size(); ++index) {
