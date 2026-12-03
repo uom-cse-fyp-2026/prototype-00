@@ -12,9 +12,34 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 import jobs
+import model_assets
 
 
 class JobControlTests(unittest.TestCase):
+    def test_qwen_benchmark_forwards_inspector_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            results = root / "benchmark"
+            arguments = ["model_assets.py", "benchmark", "--binary", str(root / "native"),
+                         "--results", str(results), "--inspector", "hierarchical_eager"]
+            projection = {"weight_shape": [2, 2], "tensor": "k_proj", "activations": "synthetic"}
+
+            def run_benchmark(*_args, **_kwargs):
+                results.mkdir()
+
+            with mock.patch.object(sys, "argv", arguments), \
+                    mock.patch.object(model_assets, "CACHE", root / "hub"), \
+                    mock.patch.object(model_assets, "enter_model_environment"), \
+                    mock.patch.object(model_assets, "checkpoint", return_value=root), \
+                    mock.patch.object(model_assets, "export_projection", return_value=projection), \
+                    mock.patch.object(model_assets.subprocess, "run", side_effect=run_benchmark) as native, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                model_assets.main()
+            positional, _ = native.call_args
+            command = positional[0]
+            self.assertEqual(command[1], "projection-bench")
+            self.assertEqual(command[command.index("--inspector") + 1], "hierarchical_eager")
+
     def test_rejects_path_traversal(self):
         for job in ("../other", "/tmp/other", "not-a-job"):
             with self.assertRaises(ValueError):

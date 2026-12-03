@@ -61,6 +61,7 @@ if(NM_ENABLE_MLIR)
 endif()
 add_library(neurominds
   src/quantization/quantization.cpp src/kernels/kernels.cpp src/inspector/inspector.cpp
+  src/inspector/hierarchical_inspector.cpp
   src/runtime/policy.cpp src/runtime/cache.cpp src/executor/executor.cpp
   src/benchmark/experiments.cpp src/model/model.cpp src/runtime/io.cpp ${MLIR_OBJECT})
 add_dependencies(neurominds nm_generated)

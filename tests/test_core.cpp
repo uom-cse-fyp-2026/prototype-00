@@ -8,6 +8,7 @@
 #include <functional>
 #include <iostream>
 #include <set>
+#include <utility>
 
 namespace {
 void check(bool condition, const char* expression, int line) {
@@ -161,12 +162,12 @@ void quality_is_separate() {
   CHECK(nm::relative_l2(y, reference) > .9);
   CHECK(nm::relative_l2(y, nm::variant_reference(x, w, shape, nm::Variant::A8, 1.0f / 127)) < 1e-6);
 }
-void cache_and_executor(nm::Backend backend) {
+void cache_and_executor(nm::Backend backend, nm::InspectorMode mode = nm::InspectorMode::Unified) {
   nm::Shape s{1, 64, 8, 32};
   auto p = fixture(s, backend);
   auto w = nm::quantize_weights(nm::synthetic_weights(s, 42), s);
   std::vector<float> x(s.inputs(), .1f);
-  nm::Executor executor(2);
+  nm::Executor executor(2, nm::InspectorFactory::create(mode, nm::OperatorKind::Linear, backend));
   auto first = executor.adaptive(x, w, s, p, backend);
   CHECK(!first.cache_hit && first.plan.variant == nm::Variant::A8);
   auto second = executor.adaptive(x, w, s, p, backend);
@@ -188,17 +189,158 @@ void cache_and_executor(nm::Backend backend) {
   p.bf16_us = p.bf16_p95_us = .000001;
   CHECK(executor.adaptive(x, w, s, p, backend).plan.variant == nm::Variant::Bf16);
 }
-void same_bucket_rechecks_guard() {
+void same_bucket_rechecks_guard(nm::InspectorMode mode = nm::InspectorMode::Unified) {
   nm::Shape s{1, 64, 2, 32};
   auto p = fixture(s, nm::Backend::Scalar); p.max_abs_limit = 1.03;
   auto w = nm::quantize_weights(nm::synthetic_weights(s, 42), s);
-  nm::Executor e;
+  nm::Executor e(2, nm::InspectorFactory::create(mode, nm::OperatorKind::Linear, p.backend));
   std::vector<float> low(s.inputs(), 1.02f), high(s.inputs(), 1.04f);
   auto a = e.adaptive(low, w, s, p, p.backend), b = e.adaptive(high, w, s, p, p.backend);
   CHECK(a.descriptor.bucket == b.descriptor.bucket);
   CHECK(a.plan.variant == nm::Variant::A8);
   CHECK(b.cache_hit && b.fallback && b.plan.variant == nm::Variant::Bf16);
+  auto ablation = e.adaptive(high, w, s, p, p.backend, false, true);
+  CHECK(!ablation.cache_hit && !ablation.fallback && ablation.plan.variant == nm::Variant::A8);
+  CHECK(ablation.plan.key.guard_disabled);
 }
+
+class RecordingOperator final : public nm::OperatorInspector {
+ public:
+  nm::Descriptor describe(const nm::InspectionContext& context) const override {
+    ++scans;
+    return linear_.describe(context);
+  }
+
+  void evaluate(const nm::InspectionContext& context, nm::InspectionResult& result) const override {
+    CHECK(scans == evaluations + 1);
+    CHECK(result.supported && !result.faster);
+    ++evaluations;
+    linear_.evaluate(context, result);
+  }
+
+  mutable unsigned scans = 0;
+  mutable unsigned evaluations = 0;
+
+ private:
+  nm::LinearInspector linear_;
+};
+
+void inspector_factory_and_coordination() {
+  using nm::Backend;
+  using nm::InspectorMode;
+  using nm::OperatorKind;
+  constexpr auto eager = InspectorMode::HierarchicalEager;
+  CHECK(!nm::InspectorFactory::create(InspectorMode::Unified, OperatorKind::Linear, Backend::Scalar));
+  auto root = nm::InspectorFactory::create(eager, OperatorKind::Linear, Backend::Scalar);
+  CHECK(root != nullptr);
+  CHECK(dynamic_cast<const nm::LinearInspector*>(&root->operator_inspector()));
+  rejects([] { nm::InspectorFactory::create(eager, static_cast<OperatorKind>(99), Backend::Scalar); });
+  rejects([] { nm::InspectorFactory::create(eager, OperatorKind::Linear, static_cast<Backend>(99)); });
+  if (!nm::mlir_available()) {
+    rejects([] { nm::InspectorFactory::create(eager, OperatorKind::Linear, Backend::Mlir); });
+  }
+
+  const nm::Shape shape{1, 4, 2, 2};
+  const auto policy = fixture(shape, Backend::Scalar);
+  const std::vector<float> input(shape.inputs(), .5f);
+  const nm::InspectionContext context{input, shape, policy, policy.backend};
+  auto recording = std::make_unique<RecordingOperator>();
+  const auto* operator_observer = recording.get();
+  const nm::RootInspector composite(std::move(recording), nm::HardwareInspector{}.capabilities());
+  for (unsigned invocation = 1; invocation <= 2; ++invocation) {
+    nm::InspectionResult result{composite.describe(context), 1.0};
+    const nm::Inspector& inspector = composite;
+    inspector.evaluate(context, result);
+    CHECK(result.descriptor.observed == input.size());
+    CHECK(result.supported && result.risk_ok && result.faster);
+    CHECK(operator_observer->scans == invocation && operator_observer->evaluations == invocation);
+  }
+}
+
+void hierarchical_decision_parity(nm::Backend backend) {
+  const nm::Shape shape{2, nm::generated::sample_size, 2, 32};
+  auto policy = fixture(shape, backend);
+  policy.max_abs_limit = 1;
+  policy.bf16_us = 100;
+  policy.a8_us = 85;
+  policy.bf16_p95_us = 120;
+  policy.a8_p95_us = 110;
+  policy.decision_us = 2;
+  auto root = nm::InspectorFactory::create(nm::InspectorMode::HierarchicalEager, nm::OperatorKind::Linear, backend);
+  auto compare = [&](const nm::InspectionContext& context, double inspection_us, bool supported, bool risk_ok) {
+    nm::InspectionResult flat{nm::inspect(context.input, context.shape, context.policy.clip, context.sampled), inspection_us};
+    nm::InspectionResult tree{root->describe(context), inspection_us};
+    nm::evaluate_unified(context, flat);
+    root->evaluate(context, tree);
+    const auto& a = flat.descriptor;
+    const auto& b = tree.descriptor;
+    CHECK(a.max_abs == b.max_abs && a.mean_abs == b.mean_abs && a.percentile99 == b.percentile99);
+    CHECK(a.outlier_fraction == b.outlier_fraction && a.clipping_fraction == b.clipping_fraction);
+    CHECK(a.observed == b.observed && a.bytes_read == b.bytes_read && a.sampled == b.sampled && a.bucket == b.bucket);
+    CHECK(flat.supported == tree.supported && tree.supported == supported);
+    CHECK(flat.risk_ok == tree.risk_ok && tree.risk_ok == risk_ok);
+    CHECK(flat.faster == tree.faster && tree.faster == (inspection_us < 8));
+  };
+  for (bool sampled : {false, true}) {
+    policy.sampled = sampled;
+    const std::vector<float> safe(shape.inputs(), 1.0f), unsafe(shape.inputs(), 1.05f);
+    for (double us : {7.5, 8.0, 8.5}) {
+      compare({safe, shape, policy, backend, sampled}, us, true, true);
+      compare({unsafe, shape, policy, backend, sampled}, us, true, false);
+      compare({unsafe, shape, policy, backend, sampled, true}, us, true, true);
+    }
+    compare({safe, shape, policy, backend, !sampled}, 7.5, false, true);
+    auto mismatch = policy;
+    mismatch.backend = backend == nm::Backend::Scalar ? nm::Backend::Mlir : nm::Backend::Scalar;
+    compare({safe, shape, mismatch, backend, sampled}, 7.5, false, true);
+    mismatch = policy;
+    mismatch.config_hash ^= 1;
+    compare({safe, shape, mismatch, backend, sampled}, 7.5, false, true);
+    mismatch = policy;
+    mismatch.id = 0;
+    compare({safe, shape, mismatch, backend, sampled}, 7.5, false, true);
+  }
+}
+
+void hierarchical_isolation_and_invalid_input() {
+  const nm::Shape shape{2, nm::generated::sample_size, 2, 32};
+  const auto backend = nm::Backend::Scalar;
+  auto policy = fixture(shape, backend);
+  const auto weights = nm::quantize_weights(nm::synthetic_weights(shape, 42), shape);
+  const auto other_weights = nm::quantize_weights(nm::synthetic_weights(shape, 43), shape);
+  auto root = nm::InspectorFactory::create(nm::InspectorMode::HierarchicalEager, nm::OperatorKind::Linear, backend);
+  nm::Executor first(2, root), second(2, root), warmup(2, root);
+  std::vector<float> input(shape.inputs(), .5f);
+  warmup.adaptive(input, weights, shape, policy, backend);
+  CHECK(!first.adaptive(input, weights, shape, policy, backend).cache_hit);
+  CHECK(!second.adaptive(input, other_weights, shape, policy, backend).cache_hit);
+
+  auto other_policy = policy;
+  ++other_policy.id;
+  other_policy.max_abs_limit = .4;
+  const auto rejected = second.adaptive(input, other_weights, shape, other_policy, backend);
+  CHECK(rejected.fallback && rejected.plan.variant == nm::Variant::Bf16);
+  CHECK(second.counters().invalidations > 0);
+  const auto retained = first.adaptive(input, weights, shape, policy, backend);
+  CHECK(retained.cache_hit && retained.plan.variant == nm::Variant::A8);
+  CHECK(first.counters().invalidations == 0);
+
+  auto wrong_backend = policy;
+  wrong_backend.backend = nm::Backend::Mlir;
+  auto fallback = first.adaptive(input, weights, shape, wrong_backend, backend, false, true);
+  CHECK(fallback.fallback && fallback.plan.variant == nm::Variant::Bf16);
+  auto bad_weights = weights;
+  bad_weights.scales[0] = 0;
+  rejects([&] { first.adaptive(input, bad_weights, shape, policy, backend); });
+  rejects([&] { first.adaptive({.5f}, weights, shape, policy, backend); });
+
+  policy.sampled = true;
+  input[1] = std::numeric_limits<float>::quiet_NaN();  // The first two sample indices are 0 and at least 2.
+  CHECK(root->describe({input, shape, policy, backend, true}).sampled);
+  rejects([&] { first.adaptive(input, weights, shape, policy, backend, true, true); });
+  rejects([&] { first.adaptive(input, weights, shape, policy, backend, false, false); });
+}
+
 void generated_guard_equivalence() {
   nm::Shape shape{1, 64, 2, 32};
   auto scalar = fixture(shape, nm::Backend::Scalar), compiled = fixture(shape, nm::Backend::Mlir);
@@ -320,16 +462,23 @@ int main() {
     {"full and sampled inspector descriptors", inspector}, {"calibration-only guard fit and unreliable discrimination", guard_calibration},
     {"deterministic disjoint splits", deterministic_splits}, {"implementation correctness differs from quantization quality", quality_is_separate},
     {"scalar dispatch, reuse, invalidation and safe fallback", [] { cache_and_executor(nm::Backend::Scalar); }},
-    {"cache hit still rechecks current guard", same_bucket_rechecks_guard}, {"bounded cache eviction", bounded_cache},
+    {"cache hit still rechecks current guard", [] { same_bucket_rechecks_guard(); }}, {"bounded cache eviction", bounded_cache},
     {"versioned policy roundtrip and rejection", policy_roundtrip},
     {"strict mean and p95 cost boundaries", cost_guard_boundaries},
     {"FIFO hits preserve eviction order", fifo_hit_preserves_eviction_order},
-    {"bounded calibration grid and indistinguishable unsafe input", guard_candidate_grid}
+    {"bounded calibration grid and indistinguishable unsafe input", guard_candidate_grid},
+    {"inspector factory and polymorphic child coordination", inspector_factory_and_coordination},
+    {"hierarchical scalar decision parity at fixed timings", [] { hierarchical_decision_parity(nm::Backend::Scalar); }},
+    {"hierarchical scalar plan validation and fallback", [] { cache_and_executor(nm::Backend::Scalar, nm::InspectorMode::HierarchicalEager); }},
+    {"hierarchical same-bucket guard and ablation isolation", [] { same_bucket_rechecks_guard(nm::InspectorMode::HierarchicalEager); }},
+    {"hierarchical per-layer and warmup isolation and invalid inputs", hierarchical_isolation_and_invalid_input}
   };
   if (nm::mlir_available()) {
     tests.push_back({"MLIR/LLVM kernels vs scalar and independent references", [] { kernels(nm::Backend::Mlir); }});
     tests.push_back({"compiler-generated guard and MLIR executor dispatch", [] { cache_and_executor(nm::Backend::Mlir); }});
     tests.push_back({"generated guard boundary/disabled equivalence", generated_guard_equivalence});
+    tests.push_back({"hierarchical generated guard parity at fixed timings", [] { hierarchical_decision_parity(nm::Backend::Mlir); }});
+    tests.push_back({"hierarchical MLIR plan validation and dispatch", [] { cache_and_executor(nm::Backend::Mlir, nm::InspectorMode::HierarchicalEager); }});
   }
   std::size_t failed = 0;
   for (const auto& test : tests) {

@@ -200,6 +200,7 @@ def all_steps(args, sweep=False):
     p.add_argument("--warmup", type=int, default=3)
     p.add_argument("--sampled", action="store_true")
     p.add_argument("--backend", choices=("mlir", "scalar"), default="mlir")
+    p.add_argument("--inspector", choices=("unified", "hierarchical_eager"), default="unified")
     default_results = ("results/jobs/" + os.environ["NM_JOB_ID"] + "/experiment") if os.environ.get("NM_JOB_ID") else \
         "results/run-" + datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
     p.add_argument("--results", default=default_results)
@@ -227,8 +228,9 @@ def all_steps(args, sweep=False):
         if a.sampled:
             common += ["--sampled"]
         run([binary(), "calibrate", *common, "--samples", a.calibration_samples], log)
-        run([binary(), "demo", *common], log)
-        run([binary(), "bench", *common, "--samples", a.samples], log)
+        adaptive = [*common, "--inspector", a.inspector]
+        run([binary(), "demo", *adaptive], log)
+        run([binary(), "bench", *adaptive, "--samples", a.samples], log)
         provenance = destination / "compiler"
         provenance.mkdir(exist_ok=True)
         for filename in ("build_manifest.json", "compiler_manifest.json", "linear.torch.mlir", "linear.linalg.mlir",

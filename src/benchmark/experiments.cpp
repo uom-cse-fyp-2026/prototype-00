@@ -207,7 +207,8 @@ void demonstrate(const Options& o) {
   const auto original = synthetic_weights(o.shape, o.seed); const auto w = quantize_weights(original, o.shape);
   const auto ordinary = synthetic_input(o.shape, "normal", split_seed(o.seed, true, 500000));
   const auto outliers = synthetic_input(o.shape, "outliers", split_seed(o.seed, true, 500001));
-  Executor executor(generated::cache_capacity);
+  auto inspector = InspectorFactory::create(o.inspector_mode, OperatorKind::Linear, o.backend);
+  Executor executor(generated::cache_capacity, inspector);
   std::cout << "Adaptive sequence (references are evaluation-only; they never enter the inspector):\n";
   for (std::size_t i = 0; i < 5; ++i) {
     const bool outlier = i == 2;
@@ -232,7 +233,8 @@ void benchmark_weights(const Options& o, const Policy& p, const std::vector<floa
   csv << "sample,repeat,seed,regime,mode,selected,cache_hit,cache_miss,invalidations,fallback,total_us,preparation_us,kernel_us,inspector_us,validity_us,decision_us,dispatch_us,error_w4,error_fp32,actual_a8_safe,guard_accept,max_abs,clipping_fraction,inspected_bytes,weight_bytes,weight_capacity_bytes,metadata_bytes,resident_bytes,peak_resident_bytes\n";
   csv << std::setprecision(17);
   const char* modes[] = {"fp32", "static_bf16", "static_a8", "adaptive", "guard_disabled"};
-  Executor adaptive(generated::cache_capacity), ablation(generated::cache_capacity);
+  auto inspector = InspectorFactory::create(o.inspector_mode, OperatorKind::Linear, o.backend);
+  Executor adaptive(generated::cache_capacity, inspector), ablation(generated::cache_capacity, inspector);
   std::vector<double> latencies[5];
   std::size_t safe_count = 0, unsafe_count = 0, false_safe = 0, false_fallback = 0, accepted_count = 0;
   for (std::size_t i = 0; i < o.samples; ++i) {
@@ -248,7 +250,7 @@ void benchmark_weights(const Options& o, const Policy& p, const std::vector<floa
     const bool predicted = risk_accepts(d, p);
     safe_count += actual_safe; unsafe_count += !actual_safe; accepted_count += predicted;
     false_safe += predicted && !actual_safe; false_fallback += !predicted && actual_safe;
-    Executor warm(generated::cache_capacity);
+    Executor warm(generated::cache_capacity, inspector);
     for (std::size_t j = 0; j < o.warmup; ++j) {
       consume(fp32_reference(x, original, o.shape));
       consume(forced(x, w, o.shape, Variant::Bf16, p.scale, o.backend).output);
@@ -382,7 +384,11 @@ void projection(const Options& o) {
   } else {
     const auto p = load_policy(o.policy); require_matching(o, p);
     Invocation r;
-    if (o.variant == "adaptive") { Executor executor(generated::cache_capacity); r = executor.adaptive(x, w, o.shape, p, o.backend, o.sampled); }
+    if (o.variant == "adaptive") {
+      auto inspector = InspectorFactory::create(o.inspector_mode, OperatorKind::Linear, o.backend);
+      Executor executor(generated::cache_capacity, inspector);
+      r = executor.adaptive(x, w, o.shape, p, o.backend, o.sampled);
+    }
     else if (o.variant == "bf16" || o.variant == "a8") {
       r = forced(x, w, o.shape, o.variant == "bf16" ? Variant::Bf16 : Variant::A8, p.scale, o.backend);
       r.descriptor = inspect(x, o.shape, p.clip, o.sampled);

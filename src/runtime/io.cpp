@@ -118,6 +118,8 @@ void write_manifest(const Options& o, const Policy* p, const std::string& kind, 
   }
   if (!o.external_weights.empty()) out << ",\n\"weight_source\":\"external_float32_le\",\n\"activations\":"
     << json_quote(o.calibration_inputs.empty() ? "synthetic" : "external_float32_le");
+  if (kind == "held_out_evaluation_policy_frozen")
+    out << ",\n\"inspector_mode\":" << json_quote(name(o.inspector_mode));
   if (p) out << ",\n\"policy\":{\"id\":" << p->id << ",\"clip\":" << p->clip << ",\"scale\":" << p->scale
     << ",\"guard_enabled\":" << (p->guard_enabled ? "true" : "false") << ",\"max_abs_limit\":" << p->max_abs_limit
     << ",\"clipping_limit\":" << p->clipping_limit << ",\"bf16_us\":" << p->bf16_us << ",\"a8_us\":" << p->a8_us << "}";
