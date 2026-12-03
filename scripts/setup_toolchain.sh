@@ -5,8 +5,13 @@ NM_SETUP_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export NM_ENV_ROOT="${NM_ENV_ROOT:-$NM_SETUP_ROOT}"
 NM_SETUP_JOBS="${JOBS:-4}"
 NM_LINK_JOBS="${LINK_JOBS:-1}"
+NM_SETUP_MODEL=""
+if [[ $# -eq 2 && "$1" == --model && "$2" == qwen3-8b ]]; then
+  NM_SETUP_MODEL="$2"
+  shift 2
+fi
 if [[ $# -ne 0 || ! "$NM_SETUP_JOBS" =~ ^[1-9][0-9]*$ || ! "$NM_LINK_JOBS" =~ ^[1-9][0-9]*$ ]]; then
-  echo "setup takes no arguments; set JOBS=N and LINK_JOBS=N to control parallelism" >&2
+  echo "usage: setup [--model qwen3-8b]; set JOBS=N and LINK_JOBS=N to control parallelism" >&2
   exit 2
 fi
 if [[ "$(uname -s)" != Linux || "$(uname -m)" != x86_64 ]]; then
@@ -70,6 +75,28 @@ if len(lines) < 2 or lines[0] != '@EXPLICIT':
 PY
 mv "$NM_BOOTSTRAP/host-explicit-linux-64.txt.tmp" "$NM_BOOTSTRAP/host-explicit-linux-64.txt"
 source "$NM_SETUP_ROOT/env.sh"
+
+if [[ -n "$NM_SETUP_MODEL" ]]; then
+  echo "Starting model prefetch alongside the remaining toolchain setup."
+  "$NM_HOST_PREFIX/bin/python" "$NM_SETUP_ROOT/tools/model_assets.py" fetch "$NM_SETUP_MODEL" &
+  NM_MODEL_PID=$!
+  wait_for_model() {
+    local setup_status=$? model_status=0
+    trap - EXIT
+    if (( setup_status != 0 )); then
+      echo "Toolchain setup failed. Waiting for the checkpoint download to finish." >&2
+    fi
+    wait "$NM_MODEL_PID" || model_status=$?
+    if (( setup_status != 0 )); then
+      exit "$setup_status"
+    fi
+    if (( model_status != 0 )); then
+      echo "Toolchain setup completed. Retry the checkpoint with just model-fetch $NM_SETUP_MODEL." >&2
+    fi
+    exit "$model_status"
+  }
+  trap wait_for_model EXIT
+fi
 
 echo "Setup stage: fetching the pinned torch-mlir and LLVM sources"
 if [[ ! -d "$NM_SOURCE" ]]; then
