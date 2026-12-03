@@ -89,7 +89,7 @@ Invocation Executor::execute(const std::vector<float>& input, const PackedWeight
   // Full policy structure/environment validation happens once at calibration/load.
   const InspectionContext context{input, shape, policy, backend};
   const bool compatible_policy = policy_matches(context, current.sampled, generated::config_hash) &&
-                                 valid_activation_policy(policy);
+                                 valid_activation_policy(policy) && policy.scale == policy.clip / 127;
 
   const bool legal_plan =
       compatible_policy &&
@@ -172,6 +172,24 @@ Invocation Executor::adaptive(const std::vector<float>& input, const PackedWeigh
       result.total_us = elapsed_us(invocation_start);
       return result;
     }
+  }
+
+  // Skip inspection and cache lookup only when A8 cannot win even with zero inspection cost.
+  // Inspector modes retain their full evaluation and trace for cost-rejected invocations.
+  validate_shape(shape);
+  const bool effective_sampled = effectively_sampled(context);
+  const bool compatible = generated::a8_approved &&
+      policy_matches(context, effective_sampled, generated::config_hash) &&
+      valid_activation_policy(policy) && policy.scale == policy.clip / 127;
+  if (!inspector_ && !optimized_unified_ && compatible &&
+      (policy.guard_enabled || guard_disabled) && !cost_accepts(Descriptor{}, policy, 0)) {
+    Descriptor skipped;
+    skipped.sampled = effective_sampled;
+    auto plan = make_plan(plan_key(shape, skipped, policy, backend, guard_disabled), Variant::Bf16);
+    auto result = execute(input, weights, shape, policy, backend, plan, skipped, guard_disabled);
+    if (result.reason.empty()) result.reason = "cost precheck rejected A8; risk not evaluated";
+    result.total_us = elapsed_us(invocation_start);
+    return result;
   }
 
   // Every candidate plan uses a fresh descriptor, even when its bucket matches.
