@@ -137,6 +137,37 @@ bool cost_accepts(const Descriptor&, const Policy& policy, double inspection_us)
   return mean_is_better && p95_is_better;
 }
 
+bool effectively_sampled(const InspectionContext& context) {
+  return context.sampled && context.input.size() > generated::sample_size;
+}
+
+bool preflight_eligible(const InspectionContext& context, std::uint64_t config_hash, bool a8_approved) {
+  return a8_approved && policy_matches(context, effectively_sampled(context), config_hash) && valid_activation_policy(context.policy);
+}
+
+InspectionRejection preflight_rejection(const InspectionContext& context, bool eligible) {
+  if (!eligible) return InspectionRejection::UnsupportedPolicy;
+  if (!context.guard_disabled && !context.policy.guard_enabled) return InspectionRejection::GuardDisabled;
+  return InspectionRejection::None;
+}
+
+void preflight_unified_optimized(const InspectionContext& context, InspectionTrace& trace) {
+  time_inspection_stage(context.profile, trace.eligibility_us, [&] {
+    trace.rejection = preflight_rejection(context, preflight_eligible(context, generated::config_hash, generated::a8_approved));
+  });
+}
+
+void evaluate_unified_optimized(const InspectionContext& context, InspectionResult& result) {
+  result.supported = true;
+  result.risk_ok = context.guard_disabled;
+  if (!context.guard_disabled) time_inspection_stage(context.profile, result.trace.risk_us, [&] {
+    result.risk_ok = risk_accepts(result.descriptor, context.policy);
+  });
+  if (result.risk_ok) time_inspection_stage(context.profile, result.trace.cost_us, [&] {
+    result.faster = cost_accepts(result.descriptor, context.policy, result.inspector_us);
+  });
+}
+
 PlanKey plan_key(const Shape& shape, const Descriptor& descriptor, const Policy& policy,
                  Backend backend, bool guard_disabled) {
   PlanKey key;

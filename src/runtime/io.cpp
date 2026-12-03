@@ -118,12 +118,46 @@ void write_manifest(const Options& o, const Policy* p, const std::string& kind, 
   }
   if (!o.external_weights.empty()) out << ",\n\"weight_source\":\"external_float32_le\",\n\"activations\":"
     << json_quote(o.calibration_inputs.empty() ? "synthetic" : "external_float32_le");
-  if (kind == "held_out_evaluation_policy_frozen")
-    out << ",\n\"inspector_mode\":" << json_quote(name(o.inspector_mode));
+  if (kind == "held_out_evaluation_policy_frozen") {
+    out << ",\n\"inspector_mode\":" << json_quote(o.compare_inspectors ? "comparison" : name(o.inspector_mode))
+        << ",\n\"inspector_profiled\":" << (o.profile_inspector ? "true" : "false")
+        << ",\n\"shared_policy_comparison\":" << (o.compare_inspectors ? "true" : "false");
+    if (o.compare_inspectors) write_inspector_modes(out, o);
+  }
   if (p) out << ",\n\"policy\":{\"id\":" << p->id << ",\"clip\":" << p->clip << ",\"scale\":" << p->scale
     << ",\"guard_enabled\":" << (p->guard_enabled ? "true" : "false") << ",\"max_abs_limit\":" << p->max_abs_limit
     << ",\"clipping_limit\":" << p->clipping_limit << ",\"bf16_us\":" << p->bf16_us << ",\"a8_us\":" << p->a8_us << "}";
   out << ",\n\"limitations\":\"VM measurements are preliminary; no energy, thermal or counter claims; operator error is not model quality\"\n}\n";
   if (!out) throw std::runtime_error("failed writing manifest");
+}
+
+void write_inspector_modes(std::ostream& out, const Options& options) {
+  out << ",\n\"inspector_modes\":[";
+  const auto modes = experiment_inspectors(options);
+  for (std::size_t i = 0; i < modes.size(); ++i) {
+    if (i) out << ',';
+    out << json_quote(name(modes[i]));
+  }
+  out << ']';
+}
+
+void write_inspection_csv_header(std::ostream& out) {
+  out << ",descriptor_available,cache_lookup,inspector_profiled,root_coordination_us,descriptor_us,eligibility_us"
+         ",risk_us,cost_us,child_invocations,skipped_child_invocations,inspection_rejection"
+         ",child_cache_lookup_us,child_cache_hit,child_cache_miss,child_cache_invalidated,inspector_bytes,child_cache_bytes";
+}
+
+void write_inspection_csv(std::ostream& out, const InspectionTrace& trace, bool descriptor_available, bool cache_lookup) {
+  out << ',' << descriptor_available << ',' << cache_lookup << ',' << trace.profiled << ',';
+  if (trace.profiled) {
+    out << trace.root_us << ',' << trace.descriptor_us << ',' << trace.eligibility_us
+        << ',' << trace.risk_us << ',' << trace.cost_us;
+  } else {
+    out << ",,,,";
+  }
+  out << ',' << trace.child_invocations << ',' << trace.skipped_child_invocations << ',' << name(trace.rejection) << ',';
+  if (trace.profiled) out << trace.child_cache_lookup_us;
+  out << ',' << trace.child_cache_hit << ',' << trace.child_cache_miss << ',' << trace.child_cache_invalidated
+      << ',' << trace.inspector_bytes << ',' << trace.child_cache_bytes;
 }
 }

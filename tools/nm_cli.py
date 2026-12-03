@@ -200,7 +200,10 @@ def all_steps(args, sweep=False):
     p.add_argument("--warmup", type=int, default=3)
     p.add_argument("--sampled", action="store_true")
     p.add_argument("--backend", choices=("mlir", "scalar"), default="mlir")
-    p.add_argument("--inspector", choices=("unified", "hierarchical_eager"), default="unified")
+    inspector = p.add_mutually_exclusive_group()
+    inspector.add_argument("--inspector", choices=("unified", "hierarchical_eager", "hierarchical_selective", "unified_optimized", "hierarchical_cached"))
+    inspector.add_argument("--compare-inspectors", action="store_true")
+    p.add_argument("--profile-inspector", action="store_true")
     default_results = ("results/jobs/" + os.environ["NM_JOB_ID"] + "/experiment") if os.environ.get("NM_JOB_ID") else \
         "results/run-" + datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
     p.add_argument("--results", default=default_results)
@@ -228,9 +231,14 @@ def all_steps(args, sweep=False):
         if a.sampled:
             common += ["--sampled"]
         run([binary(), "calibrate", *common, "--samples", a.calibration_samples], log)
-        adaptive = [*common, "--inspector", a.inspector]
+        adaptive = [*common]
+        if a.inspector is not None:
+            adaptive += ["--inspector", a.inspector]
+        if a.profile_inspector:
+            adaptive.append("--profile-inspector")
         run([binary(), "demo", *adaptive], log)
-        run([binary(), "bench", *adaptive, "--samples", a.samples], log)
+        comparison = ["--compare-inspectors"] if a.compare_inspectors else []
+        run([binary(), "bench", *adaptive, *comparison, "--samples", a.samples], log)
         provenance = destination / "compiler"
         provenance.mkdir(exist_ok=True)
         for filename in ("build_manifest.json", "compiler_manifest.json", "linear.torch.mlir", "linear.linalg.mlir",
@@ -312,7 +320,7 @@ def main():
         archive = ROOT / "results" / ("diagnostics-" + datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S") + ".tar.gz")
         with tarfile.open(archive, "w:gz") as output:
             for file in target.rglob("*"):
-                if file.is_file() and file.suffix in (".json", ".csv", ".log", ".txt", ".md", ".nm", ".mlir", ".ll", ".sha256"):
+                if file.is_file() and file.suffix in (".json", ".csv", ".log", ".txt", ".md", ".nm", ".mlir", ".ll", ".sha256", ".svg"):
                     output.add(file, arcname=str(file.relative_to(ROOT)))
         print(archive)
     else:

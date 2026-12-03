@@ -151,12 +151,17 @@ def benchmark(args, binary):
             metadata.update(activations=source, prompt_capture=capture)
         command = [str(binary), "projection-bench", "--weights", str(weights), "--results", str(results),
                    "--input", str(columns), "--output", str(rows), "--backend", args.backend,
-                   "--inspector", args.inspector,
                    "--batch", str(args.batch), "--group", str(args.group), "--seed", str(args.seed),
                    "--samples", str(calibration_samples), "--evaluation-samples", str(evaluation_samples),
                    "--repeats", str(args.repeats), "--warmup", str(args.warmup), *activation_options]
+        if args.compare_inspectors:
+            command.append("--compare-inspectors")
+        elif args.inspector is not None:
+            command.extend(("--inspector", args.inspector))
         if args.sampled:
             command.append("--sampled")
+        if args.profile_inspector:
+            command.append("--profile-inspector")
         print(f"Benchmarking {metadata['tensor']} ({rows} x {columns}) with {metadata['activations']} activations", flush=True)
         subprocess.run(command, cwd=ROOT, check=True)
     (results / "checkpoint.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
@@ -180,7 +185,10 @@ def main():
     bench.add_argument("--layer", type=int, choices=range(36), default=0, metavar="0-35")
     bench.add_argument("--projection", choices=("q_proj", "k_proj", "v_proj", "o_proj"), default="k_proj")
     bench.add_argument("--backend", choices=("mlir", "scalar"), default="mlir")
-    bench.add_argument("--inspector", choices=("unified", "hierarchical_eager"), default="unified")
+    inspector = bench.add_mutually_exclusive_group()
+    inspector.add_argument("--inspector", choices=("unified", "hierarchical_eager", "hierarchical_selective", "unified_optimized", "hierarchical_cached"))
+    inspector.add_argument("--compare-inspectors", action="store_true")
+    bench.add_argument("--profile-inspector", action="store_true")
     bench.add_argument("--batch", type=int, default=8, help="activation rows per sample (default: 8)")
     bench.add_argument("--group", type=int, default=32)
     bench.add_argument("--seed", type=int, default=4533)

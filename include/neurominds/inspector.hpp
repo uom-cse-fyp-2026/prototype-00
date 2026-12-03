@@ -1,5 +1,6 @@
 #pragma once
 #include "types.hpp"
+#include <cmath>
 
 namespace nm {
 
@@ -10,6 +11,7 @@ struct InspectionContext {
   Backend backend;
   bool sampled = false;
   bool guard_disabled = false;
+  bool profile = false;
 };
 
 struct InspectionResult {
@@ -18,6 +20,7 @@ struct InspectionResult {
   bool supported = false;
   bool risk_ok = false;
   bool faster = false;
+  InspectionTrace trace;
 };
 
 // Compute current features using a full scan or deterministic bounded sampling.
@@ -32,12 +35,34 @@ bool risk_accepts(const Descriptor& descriptor, const Policy& policy);
 bool cost_accepts(const Descriptor& descriptor, const Policy& policy, double measured_inspector_us);
 
 // Selection support check shared by both inspectors. Final validation is in Executor::execute().
-inline bool supports_a8(const InspectionContext& context, const Descriptor& descriptor,
-                        std::uint64_t config_hash, bool a8_approved) {
+inline bool policy_matches(const InspectionContext& context, bool sampled, std::uint64_t config_hash) {
   const auto& policy = context.policy;
   return policy.shape == context.shape && policy.backend == context.backend &&
-         policy.config_hash == config_hash && policy.sampled == descriptor.sampled &&
-         policy.id != 0 && a8_approved;
+         policy.config_hash == config_hash && policy.sampled == sampled && policy.id != 0;
+}
+
+inline bool valid_activation_policy(const Policy& policy) {
+  return std::isfinite(policy.scale) && policy.scale > 0 &&
+         std::isfinite(policy.clip) && policy.clip > 0;
+}
+
+bool effectively_sampled(const InspectionContext&);
+bool preflight_eligible(const InspectionContext&, std::uint64_t config_hash, bool a8_approved);
+InspectionRejection preflight_rejection(const InspectionContext&, bool eligible);
+
+// The flat control applies the selective checks without constructing inspector children.
+void preflight_unified_optimized(const InspectionContext&, InspectionTrace&);
+void evaluate_unified_optimized(const InspectionContext&, InspectionResult&);
+
+template <typename Operation>
+void time_inspection_stage(bool profile, double& duration, Operation operation) {
+  if (!profile) {
+    operation();
+    return;
+  }
+  const auto start = Clock::now();
+  operation();
+  duration = elapsed_us(start);
 }
 
 // Evaluate the original flat checks on a freshly measured descriptor and inspection duration.

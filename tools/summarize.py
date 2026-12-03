@@ -326,11 +326,19 @@ def summarize(path):
 
 
 if __name__ == "__main__":
+    from compare_inspectors import summarize_comparison
+
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("path", type=Path, nargs="?", default=Path("results"))
+    p.add_argument("--plot", action="store_true", help="write an SVG latency plot for inspector comparisons")
     a = p.parse_args()
-    paths = [a.path] if a.path.is_file() else sorted(a.path.rglob("benchmark.csv"))
+    comparison_files = ("comparison.csv", "model_comparison.csv")
+    filenames = ("benchmark.csv", *comparison_files)
+    paths = [a.path] if a.path.is_file() else sorted(path for filename in filenames for path in a.path.rglob(filename))
     if not paths:
-        p.error("no benchmark.csv files found; run ./nm bench or ./nm all on the VM")
+        p.error("no benchmark or comparison CSVs found")
     for path in paths:
-        summarize(path)
+        if path.name in comparison_files:
+            summarize_comparison(path, a.plot)
+        else:
+            summarize(path)

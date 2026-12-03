@@ -13,6 +13,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 import jobs
 import model_assets
+import qwen_prompt_inputs
 
 
 class JobControlTests(unittest.TestCase):
@@ -21,7 +22,7 @@ class JobControlTests(unittest.TestCase):
             root = Path(tmp)
             results = root / "benchmark"
             arguments = ["model_assets.py", "benchmark", "--binary", str(root / "native"),
-                         "--results", str(results), "--inspector", "hierarchical_eager"]
+                         "--results", str(results), "--inspector", "hierarchical_selective", "--profile-inspector"]
             projection = {"weight_shape": [2, 2], "tensor": "k_proj", "activations": "synthetic"}
 
             def run_benchmark(*_args, **_kwargs):
@@ -38,7 +39,40 @@ class JobControlTests(unittest.TestCase):
             positional, _ = native.call_args
             command = positional[0]
             self.assertEqual(command[1], "projection-bench")
-            self.assertEqual(command[command.index("--inspector") + 1], "hierarchical_eager")
+            self.assertEqual(command[command.index("--inspector") + 1], "hierarchical_selective")
+            self.assertIn("--profile-inspector", command)
+
+    def test_qwen_shared_comparison_captures_and_launches_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            results = root / "comparison"
+            arguments = ["model_assets.py", "benchmark", "--binary", str(root / "native"),
+                         "--results", str(results), "--compare-inspectors", "--prompts"]
+            files = {split: root / f"{split}.f32" for split in ("calibration", "evaluation")}
+            capture = {"splits": {split: {"window_count": 8} for split in files}}
+            projection = {"weight_shape": [2, 2], "tensor": "k_proj"}
+
+            def run_benchmark(*_args, **_kwargs):
+                results.mkdir()
+
+            with mock.patch.object(sys, "argv", arguments), \
+                    mock.patch.object(model_assets, "CACHE", root / "hub"), \
+                    mock.patch.object(model_assets, "enter_model_environment"), \
+                    mock.patch.object(model_assets, "checkpoint", return_value=root), \
+                    mock.patch.object(model_assets, "export_projection", return_value=projection) as export, \
+                    mock.patch.object(qwen_prompt_inputs, "capture_inputs", return_value=(files, capture)) as hook, \
+                    mock.patch.object(model_assets.subprocess, "run", side_effect=run_benchmark) as native, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                model_assets.main()
+            export.assert_called_once()
+            hook.assert_called_once()
+            native.assert_called_once()
+            positional, _ = native.call_args
+            command = positional[0]
+            self.assertIn("--compare-inspectors", command)
+            self.assertNotIn("--inspector", command)
+            self.assertEqual(command[command.index("--calibration-inputs") + 1], str(files["calibration"]))
+            self.assertEqual(command[command.index("--evaluation-inputs") + 1], str(files["evaluation"]))
 
     def test_rejects_path_traversal(self):
         for job in ("../other", "/tmp/other", "not-a-job"):

@@ -11,6 +11,13 @@
 #include <random>
 
 namespace nm {
+
+std::vector<InspectorMode> experiment_inspectors(const Options& options) {
+  if (!options.compare_inspectors) return {options.inspector_mode};
+  return {InspectorMode::Unified, InspectorMode::HierarchicalEager, InspectorMode::HierarchicalSelective,
+          InspectorMode::UnifiedOptimized, InspectorMode::HierarchicalCached};
+}
+
 namespace {
 volatile double observed_checksum = 0;
 void consume(const std::vector<float>& values) {
@@ -51,7 +58,7 @@ void require_matching(const Options& o, const Policy& p) {
 }
 Invocation forced(const std::vector<float>& x, const PackedWeights& w, const Shape& shape, Variant variant, float scale, Backend b) {
   Invocation r;
-  r.plan.variant = variant;
+  r.variant = variant;
   r.reason = "forced variant (not an adaptive selection)";
   const auto start = Clock::now();
   run_kernel(x, w, shape, variant, scale, b, r.output, r.preparation_us, r.kernel_us);
@@ -60,15 +67,25 @@ Invocation forced(const std::vector<float>& x, const PackedWeights& w, const Sha
   return r;
 }
 void print_invocation(const std::string& regime, const Invocation& r, const std::vector<float>& reference) {
-  const auto& d = r.descriptor;
-  const bool forced_mode = r.reason.rfind("forced variant", 0) == 0;
-  std::cout << std::fixed << std::setprecision(3) << "regime=" << regime << " max=" << d.max_abs << " mean=" << d.mean_abs
-    << " p99=" << d.percentile99 << " clipping=" << d.clipping_fraction << " outliers=" << d.outlier_fraction
-    << " inspected=" << d.observed << (d.sampled ? "(sampled)" : "(full)")
-    << " cache=" << (forced_mode ? "n/a" : r.cache_hit ? "hit" : "miss") << " selected=" << name(r.plan.variant)
+  std::cout << std::fixed << std::setprecision(3) << "regime=" << regime;
+  if (r.descriptor) {
+    const auto& d = *r.descriptor;
+    std::cout << " max=" << d.max_abs << " mean=" << d.mean_abs << " p99=" << d.percentile99
+              << " clipping=" << d.clipping_fraction << " outliers=" << d.outlier_fraction
+              << " inspected=" << d.observed << (d.sampled ? "(sampled)" : "(full)");
+  } else {
+    std::cout << " inspected=0";
+  }
+  std::cout << " cache=" << (!r.cache_lookup ? "n/a" : r.cache_hit ? "hit" : "miss") << " selected=" << name(r.variant)
     << " fallback=" << r.fallback << " error_w4=" << std::setprecision(6) << relative_l2(r.output, reference)
     << std::setprecision(2) << " total_us=" << r.total_us << " kernel_us=" << r.kernel_us
-    << " inspector_us=" << r.inspector_us << " reason=\"" << r.reason << "\"\n";
+    << " inspector_us=" << r.inspector_us << " reason=\"" << r.reason << "\"";
+  if (r.inspection.profiled) {
+    std::cout << " root_us=" << r.inspection.root_us << " descriptor_us=" << r.inspection.descriptor_us
+              << " eligibility_us=" << r.inspection.eligibility_us << " risk_us=" << r.inspection.risk_us
+              << " cost_us=" << r.inspection.cost_us;
+  }
+  std::cout << '\n';
 }
 }
 std::uint64_t split_seed(std::uint64_t base, bool held_out, std::size_t index) {
@@ -207,8 +224,8 @@ void demonstrate(const Options& o) {
   const auto original = synthetic_weights(o.shape, o.seed); const auto w = quantize_weights(original, o.shape);
   const auto ordinary = synthetic_input(o.shape, "normal", split_seed(o.seed, true, 500000));
   const auto outliers = synthetic_input(o.shape, "outliers", split_seed(o.seed, true, 500001));
-  auto inspector = InspectorFactory::create(o.inspector_mode, OperatorKind::Linear, o.backend);
-  Executor executor(generated::cache_capacity, inspector);
+  auto inspector = InspectorFactory::bind(o.inspector_mode, OperatorKind::Linear, o.backend);
+  Executor executor(generated::cache_capacity, inspector, o.profile_inspector);
   std::cout << "Adaptive sequence (references are evaluation-only; they never enter the inspector):\n";
   for (std::size_t i = 0; i < 5; ++i) {
     const bool outlier = i == 2;
@@ -228,14 +245,32 @@ void demonstrate(const Options& o) {
 namespace {
 void benchmark_weights(const Options& o, const Policy& p, const std::vector<float>& original,
                        const PackedWeights& w, const ExperimentInput& input) {
-  std::ofstream csv(o.output + "/benchmark.csv");
-  if (!csv) throw std::runtime_error("cannot write benchmark.csv");
-  csv << "sample,repeat,seed,regime,mode,selected,cache_hit,cache_miss,invalidations,fallback,total_us,preparation_us,kernel_us,inspector_us,validity_us,decision_us,dispatch_us,error_w4,error_fp32,actual_a8_safe,guard_accept,max_abs,clipping_fraction,inspected_bytes,weight_bytes,weight_capacity_bytes,metadata_bytes,resident_bytes,peak_resident_bytes\n";
+  const auto csv_path = o.output + (o.compare_inspectors ? "/comparison.csv" : "/benchmark.csv");
+  std::ofstream csv(csv_path);
+  if (!csv) throw std::runtime_error("cannot write " + csv_path);
+  csv << "sample,repeat,seed,regime,mode,selected,cache_hit,cache_miss,invalidations,fallback,total_us,preparation_us,kernel_us,inspector_us,validity_us,decision_us,dispatch_us,error_w4,error_fp32,actual_a8_safe,guard_accept,max_abs,clipping_fraction,inspected_bytes,weight_bytes,weight_capacity_bytes,metadata_bytes,resident_bytes,peak_resident_bytes,inspector_mode,plan_lookup_us";
+  write_inspection_csv_header(csv);
+  if (o.compare_inspectors) csv << ",policy_id,execution_order";
+  csv << '\n';
   csv << std::setprecision(17);
-  const char* modes[] = {"fp32", "static_bf16", "static_a8", "adaptive", "guard_disabled"};
-  auto inspector = InspectorFactory::create(o.inspector_mode, OperatorKind::Linear, o.backend);
-  Executor adaptive(generated::cache_capacity, inspector), ablation(generated::cache_capacity, inspector);
-  std::vector<double> latencies[5];
+  const char* static_modes[] = {"fp32", "static_bf16", "static_a8"};
+  constexpr std::size_t static_count = 3;
+  const auto inspectors = experiment_inspectors(o);
+  const auto trial_count = static_count + 2 * inspectors.size();
+  std::vector<InspectorBinding> roots;
+  std::vector<Executor> executors;
+  roots.reserve(inspectors.size());
+  executors.reserve(2 * inspectors.size());
+  for (auto mode : inspectors) {
+    roots.push_back(InspectorFactory::bind(mode, OperatorKind::Linear, o.backend));
+    executors.emplace_back(generated::cache_capacity, roots.back(), o.profile_inspector);
+    executors.emplace_back(generated::cache_capacity, roots.back(), o.profile_inspector);
+  }
+  const auto trial_name = [&](std::size_t trial) {
+    if (trial < static_count) return static_modes[trial];
+    return (trial - static_count) % 2 ? "guard_disabled" : "adaptive";
+  };
+  std::vector<std::vector<double>> latencies(trial_count);
   std::size_t safe_count = 0, unsafe_count = 0, false_safe = 0, false_fallback = 0, accepted_count = 0;
   for (std::size_t i = 0; i < o.samples; ++i) {
     const auto seed = split_seed(o.seed, true, i);
@@ -250,39 +285,50 @@ void benchmark_weights(const Options& o, const Policy& p, const std::vector<floa
     const bool predicted = risk_accepts(d, p);
     safe_count += actual_safe; unsafe_count += !actual_safe; accepted_count += predicted;
     false_safe += predicted && !actual_safe; false_fallback += !predicted && actual_safe;
-    Executor warm(generated::cache_capacity, inspector);
+    std::vector<Executor> warm;
+    warm.reserve(roots.size());
+    for (const auto& root : roots) warm.emplace_back(generated::cache_capacity, root, o.profile_inspector);
     for (std::size_t j = 0; j < o.warmup; ++j) {
       consume(fp32_reference(x, original, o.shape));
       consume(forced(x, w, o.shape, Variant::Bf16, p.scale, o.backend).output);
       consume(forced(x, w, o.shape, Variant::A8, p.scale, o.backend).output);
-      consume(warm.adaptive(x, w, o.shape, p, o.backend, o.sampled).output);
-      consume(warm.adaptive(x, w, o.shape, p, o.backend, o.sampled, true).output);
+      for (auto& executor : warm) {
+        consume(executor.adaptive(x, w, o.shape, p, o.backend, o.sampled).output);
+        consume(executor.adaptive(x, w, o.shape, p, o.backend, o.sampled, true).output);
+      }
     }
-    for (std::size_t rep = 0; rep < o.repeats; ++rep) for (std::size_t order = 0; order < 5; ++order) {
-      const auto mode = (order + rep + i) % 5; // rotate trial order, deterministic
+    for (std::size_t rep = 0; rep < o.repeats; ++rep) for (std::size_t order = 0; order < trial_count; ++order) {
+      const auto mode = (order + rep + i) % trial_count;  // Deterministic rotation across arms.
       Invocation r;
       std::size_t invalidations = 0;
       if (mode == 0) {
         const auto begin = Clock::now(); r.output = fp32_reference(x, original, o.shape); r.total_us = elapsed_us(begin);
         r.kernel_us = 0; // only whole-invocation timing is available for this reference
-      } else if (mode < 3) r = forced(x, w, o.shape, mode == 1 ? Variant::Bf16 : Variant::A8, p.scale, o.backend);
+      } else if (mode < static_count) r = forced(x, w, o.shape, mode == 1 ? Variant::Bf16 : Variant::A8, p.scale, o.backend);
       else {
-        auto& executor = mode == 3 ? adaptive : ablation;
+        const auto arm = mode - static_count;
+        auto& executor = executors[arm];
         const auto before = executor.counters().invalidations;
-        r = executor.adaptive(x, w, o.shape, p, o.backend, o.sampled, mode == 4);
+        r = executor.adaptive(x, w, o.shape, p, o.backend, o.sampled, arm % 2 != 0);
         invalidations = executor.counters().invalidations - before;
       }
       latencies[mode].push_back(r.total_us);
       const auto error = relative_l2(r.output, reference), full_error = relative_l2(r.output, full_reference);
       consume(r.output); // observable consumption outside the timed interval
-      csv << i << ',' << rep << ',' << seed << ',' << regime << ',' << modes[mode] << ','
-        << (mode == 0 ? "fp32" : name(r.plan.variant)) << ',' << r.cache_hit << ',' << (mode >= 3 && !r.cache_hit)
+      const auto* inspector_mode = mode >= static_count ? name(inspectors[(mode - static_count) / 2])
+          : o.compare_inspectors ? "shared" : name(o.inspector_mode);
+      csv << i << ',' << rep << ',' << seed << ',' << regime << ',' << trial_name(mode) << ','
+        << (mode == 0 ? "fp32" : name(r.variant)) << ',' << r.cache_hit << ',' << (r.cache_lookup && !r.cache_hit)
         << ',' << invalidations << ',' << r.fallback << ',' << r.total_us << ',' << r.preparation_us << ',' << r.kernel_us
         << ',' << r.inspector_us << ',' << r.validity_us << ',' << r.decision_us << ',' << r.dispatch_us
         << ',' << error << ',' << full_error << ',' << actual_safe << ',' << predicted << ',' << d.max_abs << ',' << d.clipping_fraction
-        << ',' << (mode >= 3 ? d.bytes_read : 0) << ',' << w.bytes() << ',' << w.capacity_bytes() << ','
-        << sizeof(Policy) + p.environment_key.capacity() + 3 * sizeof(Executor) + 3 * sizeof(Plan) * generated::cache_capacity
-        << ',' << resident_bytes() << ',' << peak_resident_bytes() << '\n';
+        << ',' << (r.descriptor ? r.descriptor->bytes_read : 0) << ',' << w.bytes() << ',' << w.capacity_bytes() << ','
+        << sizeof(Policy) + p.environment_key.capacity() + (executors.size() + warm.size()) *
+           (sizeof(Executor) + sizeof(Plan) * generated::cache_capacity)
+        << ',' << resident_bytes() << ',' << peak_resident_bytes() << ',' << inspector_mode << ',' << r.plan_lookup_us;
+      write_inspection_csv(csv, r.inspection, r.descriptor.has_value(), r.cache_lookup);
+      if (o.compare_inspectors) csv << ',' << p.id << ',' << order;
+      csv << '\n';
     }
     if ((i + 1) % 4 == 0 || i + 1 == o.samples) std::cout << "Evaluated held-out input " << i + 1 << '/' << o.samples << '\n';
   }
@@ -298,11 +344,14 @@ void benchmark_weights(const Options& o, const Policy& p, const std::vector<floa
     << ",\"unsafe_fraction_among_accepted\":" << (accepted_count ? std::to_string(static_cast<double>(false_safe) / accepted_count) : "null") << "}\n";
   if (!metrics) throw std::runtime_error("failed writing guard metrics");
   std::cout << "Held-out operator benchmark, " << name(o.backend) << "; microseconds (preliminary VM performance):\n";
-  for (std::size_t mode = 0; mode < 5; ++mode)
-    std::cout << modes[mode] << ": mean=" << mean(latencies[mode]) << " median=" << percentile(latencies[mode], .5)
-      << " p95=" << percentile(latencies[mode], .95) << '\n';
+  for (std::size_t mode = 0; mode < trial_count; ++mode) {
+    std::cout << trial_name(mode);
+    if (o.compare_inspectors && mode >= static_count) std::cout << "/" << name(inspectors[(mode - static_count) / 2]);
+    std::cout << ": mean=" << mean(latencies[mode]) << " median=" << percentile(latencies[mode], .5)
+              << " p95=" << percentile(latencies[mode], .95) << '\n';
+  }
   std::cout << "False-safe=" << false_safe << '/' << unsafe_count << " unsafe; false-fallback=" << false_fallback << '/' << safe_count
-    << " safe; packed+scales=" << w.bytes() << " bytes; checksum=" << observed_checksum << "\nSaved " << o.output << "/benchmark.csv\n";
+    << " safe; packed+scales=" << w.bytes() << " bytes; checksum=" << observed_checksum << "\nSaved " << csv_path << '\n';
 }
 
 std::ifstream open_float32(const std::string& path, std::size_t count, const char* description) {
@@ -385,8 +434,8 @@ void projection(const Options& o) {
     const auto p = load_policy(o.policy); require_matching(o, p);
     Invocation r;
     if (o.variant == "adaptive") {
-      auto inspector = InspectorFactory::create(o.inspector_mode, OperatorKind::Linear, o.backend);
-      Executor executor(generated::cache_capacity, inspector);
+      auto inspector = InspectorFactory::bind(o.inspector_mode, OperatorKind::Linear, o.backend);
+      Executor executor(generated::cache_capacity, inspector, o.profile_inspector);
       r = executor.adaptive(x, w, o.shape, p, o.backend, o.sampled);
     }
     else if (o.variant == "bf16" || o.variant == "a8") {

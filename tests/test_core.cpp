@@ -169,25 +169,26 @@ void cache_and_executor(nm::Backend backend, nm::InspectorMode mode = nm::Inspec
   std::vector<float> x(s.inputs(), .1f);
   nm::Executor executor(2, nm::InspectorFactory::create(mode, nm::OperatorKind::Linear, backend));
   auto first = executor.adaptive(x, w, s, p, backend);
-  CHECK(!first.cache_hit && first.plan.variant == nm::Variant::A8);
+  CHECK(!first.cache_hit && first.variant == nm::Variant::A8);
   auto second = executor.adaptive(x, w, s, p, backend);
-  CHECK(second.cache_hit && second.plan.variant == nm::Variant::A8);
+  CHECK(second.cache_hit && second.variant == nm::Variant::A8);
   auto outliers = x; outliers[4] = 50;
   auto rejected = executor.adaptive(outliers, w, s, p, backend);
-  CHECK(rejected.fallback && rejected.plan.variant == nm::Variant::Bf16);
+  CHECK(rejected.fallback && rejected.variant == nm::Variant::Bf16);
   auto returned = executor.adaptive(x, w, s, p, backend);
   CHECK(returned.cache_hit);
-  auto bad = first.plan; ++bad.config_version;
-  auto fallback = executor.execute(x, w, s, p, backend, bad, first.descriptor);
-  CHECK(fallback.fallback && fallback.plan.variant == nm::Variant::Bf16);
-  bad = first.plan; bad.variant = static_cast<nm::Variant>(99); bad.validity_key = nm::validity_key(bad);
-  CHECK(executor.execute(x, w, s, p, backend, bad, first.descriptor).fallback);
+  CHECK(first.plan && first.descriptor);
+  auto bad = *first.plan; ++bad.config_version;
+  auto fallback = executor.execute(x, w, s, p, backend, bad, *first.descriptor);
+  CHECK(fallback.fallback && fallback.variant == nm::Variant::Bf16);
+  bad = *first.plan; bad.variant = static_cast<nm::Variant>(99); bad.validity_key = nm::validity_key(bad);
+  CHECK(executor.execute(x, w, s, p, backend, bad, *first.descriptor).fallback);
   const auto old_invalidations = executor.counters().invalidations;
   ++p.id;
   executor.adaptive(x, w, s, p, backend);
   CHECK(executor.counters().invalidations > old_invalidations);
   p.bf16_us = p.bf16_p95_us = .000001;
-  CHECK(executor.adaptive(x, w, s, p, backend).plan.variant == nm::Variant::Bf16);
+  CHECK(executor.adaptive(x, w, s, p, backend).variant == nm::Variant::Bf16);
 }
 void same_bucket_rechecks_guard(nm::InspectorMode mode = nm::InspectorMode::Unified) {
   nm::Shape s{1, 64, 2, 32};
@@ -196,12 +197,12 @@ void same_bucket_rechecks_guard(nm::InspectorMode mode = nm::InspectorMode::Unif
   nm::Executor e(2, nm::InspectorFactory::create(mode, nm::OperatorKind::Linear, p.backend));
   std::vector<float> low(s.inputs(), 1.02f), high(s.inputs(), 1.04f);
   auto a = e.adaptive(low, w, s, p, p.backend), b = e.adaptive(high, w, s, p, p.backend);
-  CHECK(a.descriptor.bucket == b.descriptor.bucket);
-  CHECK(a.plan.variant == nm::Variant::A8);
-  CHECK(b.cache_hit && b.fallback && b.plan.variant == nm::Variant::Bf16);
+  CHECK(a.descriptor && b.descriptor && a.descriptor->bucket == b.descriptor->bucket);
+  CHECK(a.variant == nm::Variant::A8);
+  CHECK(b.cache_hit && b.fallback && b.variant == nm::Variant::Bf16);
   auto ablation = e.adaptive(high, w, s, p, p.backend, false, true);
-  CHECK(!ablation.cache_hit && !ablation.fallback && ablation.plan.variant == nm::Variant::A8);
-  CHECK(ablation.plan.key.guard_disabled);
+  CHECK(!ablation.cache_hit && !ablation.fallback && ablation.variant == nm::Variant::A8);
+  CHECK(ablation.plan && ablation.plan->key.guard_disabled);
 }
 
 class RecordingOperator final : public nm::OperatorInspector {
@@ -212,7 +213,7 @@ class RecordingOperator final : public nm::OperatorInspector {
   }
 
   void evaluate(const nm::InspectionContext& context, nm::InspectionResult& result) const override {
-    CHECK(scans == evaluations + 1);
+    CHECK(scans > evaluations);
     CHECK(result.supported && !result.faster);
     ++evaluations;
     linear_.evaluate(context, result);
@@ -248,11 +249,14 @@ void inspector_factory_and_coordination() {
   const auto* operator_observer = recording.get();
   const nm::RootInspector composite(std::move(recording), nm::HardwareInspector{}.capabilities());
   for (unsigned invocation = 1; invocation <= 2; ++invocation) {
-    nm::InspectionResult result{composite.describe(context), 1.0};
+    nm::InspectionResult result;
+    result.inspector_us = 1;
+    composite.extract(context, result);
     const nm::Inspector& inspector = composite;
     inspector.evaluate(context, result);
     CHECK(result.descriptor.observed == input.size());
     CHECK(result.supported && result.risk_ok && result.faster);
+    CHECK(result.trace.child_invocations == 4 && result.trace.skipped_child_invocations == 0);
     CHECK(operator_observer->scans == invocation && operator_observer->evaluations == invocation);
   }
 }
@@ -267,9 +271,12 @@ void hierarchical_decision_parity(nm::Backend backend) {
   policy.a8_p95_us = 110;
   policy.decision_us = 2;
   auto root = nm::InspectorFactory::create(nm::InspectorMode::HierarchicalEager, nm::OperatorKind::Linear, backend);
+  auto selective = nm::InspectorFactory::create(nm::InspectorMode::HierarchicalSelective, nm::OperatorKind::Linear, backend);
+  auto cached = nm::InspectorFactory::create(nm::InspectorMode::HierarchicalCached, nm::OperatorKind::Linear, backend);
+  nm::EligibilityCache child_cache;
   auto compare = [&](const nm::InspectionContext& context, double inspection_us, bool supported, bool risk_ok) {
-    nm::InspectionResult flat{nm::inspect(context.input, context.shape, context.policy.clip, context.sampled), inspection_us};
-    nm::InspectionResult tree{root->describe(context), inspection_us};
+    nm::InspectionResult flat{nm::inspect(context.input, context.shape, context.policy.clip, context.sampled), inspection_us, false, false, false, {}};
+    nm::InspectionResult tree{root->describe(context), inspection_us, false, false, false, {}};
     nm::evaluate_unified(context, flat);
     root->evaluate(context, tree);
     const auto& a = flat.descriptor;
@@ -280,6 +287,32 @@ void hierarchical_decision_parity(nm::Backend backend) {
     CHECK(flat.supported == tree.supported && tree.supported == supported);
     CHECK(flat.risk_ok == tree.risk_ok && tree.risk_ok == risk_ok);
     CHECK(flat.faster == tree.faster && tree.faster == (inspection_us < 8));
+    nm::InspectionResult choice;
+    choice.inspector_us = inspection_us;
+    selective->preflight(context, choice.trace);
+    if (choice.trace.rejection == nm::InspectionRejection::None) {
+      selective->extract(context, choice);
+      selective->evaluate(context, choice);
+      CHECK(choice.descriptor.bucket == b.bucket);
+    }
+    nm::InspectionResult optimized;
+    optimized.inspector_us = inspection_us;
+    nm::preflight_unified_optimized(context, optimized.trace);
+    if (optimized.trace.rejection == nm::InspectionRejection::None) {
+      optimized.descriptor = b;
+      nm::evaluate_unified_optimized(context, optimized);
+    }
+    const bool expected_a8 = tree.supported && tree.risk_ok && tree.faster;
+    CHECK((choice.supported && choice.risk_ok && choice.faster) == expected_a8);
+    CHECK((optimized.supported && optimized.risk_ok && optimized.faster) == expected_a8);
+    nm::InspectionResult reused;
+    reused.inspector_us = inspection_us;
+    cached->preflight(context, reused.trace, &child_cache);
+    if (reused.trace.rejection == nm::InspectionRejection::None) {
+      cached->extract(context, reused);
+      cached->evaluate(context, reused);
+    }
+    CHECK((reused.supported && reused.risk_ok && reused.faster) == expected_a8);
   };
   for (bool sampled : {false, true}) {
     policy.sampled = sampled;
@@ -302,13 +335,13 @@ void hierarchical_decision_parity(nm::Backend backend) {
   }
 }
 
-void hierarchical_isolation_and_invalid_input() {
+void hierarchical_isolation_and_invalid_input(nm::InspectorMode mode = nm::InspectorMode::HierarchicalEager) {
   const nm::Shape shape{2, nm::generated::sample_size, 2, 32};
   const auto backend = nm::Backend::Scalar;
   auto policy = fixture(shape, backend);
   const auto weights = nm::quantize_weights(nm::synthetic_weights(shape, 42), shape);
   const auto other_weights = nm::quantize_weights(nm::synthetic_weights(shape, 43), shape);
-  auto root = nm::InspectorFactory::create(nm::InspectorMode::HierarchicalEager, nm::OperatorKind::Linear, backend);
+  auto root = nm::InspectorFactory::create(mode, nm::OperatorKind::Linear, backend);
   nm::Executor first(2, root), second(2, root), warmup(2, root);
   std::vector<float> input(shape.inputs(), .5f);
   warmup.adaptive(input, weights, shape, policy, backend);
@@ -319,16 +352,16 @@ void hierarchical_isolation_and_invalid_input() {
   ++other_policy.id;
   other_policy.max_abs_limit = .4;
   const auto rejected = second.adaptive(input, other_weights, shape, other_policy, backend);
-  CHECK(rejected.fallback && rejected.plan.variant == nm::Variant::Bf16);
+  CHECK(rejected.fallback && rejected.variant == nm::Variant::Bf16);
   CHECK(second.counters().invalidations > 0);
   const auto retained = first.adaptive(input, weights, shape, policy, backend);
-  CHECK(retained.cache_hit && retained.plan.variant == nm::Variant::A8);
+  CHECK(retained.cache_hit && retained.variant == nm::Variant::A8);
   CHECK(first.counters().invalidations == 0);
 
   auto wrong_backend = policy;
   wrong_backend.backend = nm::Backend::Mlir;
   auto fallback = first.adaptive(input, weights, shape, wrong_backend, backend, false, true);
-  CHECK(fallback.fallback && fallback.plan.variant == nm::Variant::Bf16);
+  CHECK(fallback.fallback && fallback.variant == nm::Variant::Bf16);
   auto bad_weights = weights;
   bad_weights.scales[0] = 0;
   rejects([&] { first.adaptive(input, bad_weights, shape, policy, backend); });
@@ -339,6 +372,171 @@ void hierarchical_isolation_and_invalid_input() {
   CHECK(root->describe({input, shape, policy, backend, true}).sampled);
   rejects([&] { first.adaptive(input, weights, shape, policy, backend, true, true); });
   rejects([&] { first.adaptive(input, weights, shape, policy, backend, false, false); });
+}
+
+void selective_dispatch(nm::Backend backend) {
+  using nm::InspectionRejection;
+  using nm::Variant;
+  const nm::Shape shape{2, nm::generated::sample_size, 2, 32};
+  const auto weights = nm::quantize_weights(nm::synthetic_weights(shape, 42), shape);
+  const std::vector<float> safe(shape.inputs(), .5f), unsafe(shape.inputs(), 10.f);
+  auto guarded = fixture(shape, backend);
+  auto disabled = guarded;
+  disabled.id = 124;
+  disabled.guard_enabled = false;
+  auto unsupported = guarded;
+  unsupported.id = 125;
+  unsupported.config_hash ^= 1;
+  auto expensive = guarded;
+  expensive.id = 126;
+  expensive.bf16_us = expensive.bf16_p95_us = .000001;
+
+  auto operation = std::make_unique<RecordingOperator>();
+  const auto* observed = operation.get();
+  auto root = std::make_shared<const nm::RootInspector>(std::move(operation), nm::HardwareInspector{}.capabilities(),
+                                                        nm::InspectorMode::HierarchicalSelective);
+  nm::Executor selective(4, root, true);
+  auto flat = nm::InspectorFactory::bind(nm::InspectorMode::UnifiedOptimized, nm::OperatorKind::Linear, backend);
+  CHECK(!flat.root);
+  nm::Executor optimized(4, flat, true);
+  const auto cached_binding = nm::InspectorFactory::bind(nm::InspectorMode::HierarchicalCached, nm::OperatorKind::Linear, backend);
+  nm::Executor cached(4, cached_binding, true);
+  nm::Executor eager(4, nm::InspectorFactory::create(nm::InspectorMode::HierarchicalEager, nm::OperatorKind::Linear, backend));
+  const auto compare = [&](const nm::Policy& policy, const std::vector<float>& input,
+                           bool ablation, Variant variant, InspectionRejection rejection,
+                           unsigned children, bool lookup) {
+    const auto flat_output = eager.adaptive(input, weights, shape, policy, backend, false, ablation);
+    const auto result = selective.adaptive(input, weights, shape, policy, backend, false, ablation);
+    const auto flat_selective = optimized.adaptive(input, weights, shape, policy, backend, false, ablation);
+    CHECK(flat_selective.output == result.output && flat_selective.variant == result.variant);
+    CHECK(flat_selective.fallback == result.fallback && flat_selective.cache_hit == result.cache_hit);
+    CHECK(flat_selective.cache_lookup == lookup && flat_selective.inspection.rejection == rejection);
+    CHECK(flat_selective.inspection.child_invocations == 0 && flat_selective.inspection.root_us == 0);
+    const auto child_cached = cached.adaptive(input, weights, shape, policy, backend, false, ablation);
+    CHECK(child_cached.output == result.output && child_cached.variant == result.variant);
+    CHECK(child_cached.fallback == result.fallback && child_cached.cache_lookup == lookup);
+    CHECK(child_cached.inspection.rejection == rejection && child_cached.cache_hit == result.cache_hit);
+    CHECK(result.output == flat_output.output);
+    CHECK(result.variant == flat_output.variant && result.variant == variant);
+    CHECK(result.fallback == flat_output.fallback);
+    CHECK(result.cache_lookup == lookup && result.descriptor.has_value() == lookup && result.plan.has_value() == lookup);
+    CHECK(result.inspection.rejection == rejection && result.inspection.profiled);
+    CHECK(result.inspection.child_invocations == children && result.inspection.skipped_child_invocations == 4 - children);
+    if (lookup) {
+      CHECK(result.plan->validity_key == nm::validity_key(*result.plan));
+    } else {
+      CHECK(!result.cache_hit && result.inspector_us == 0 && result.inspection.descriptor_us == 0);
+      CHECK(result.inspection.risk_us == 0 && result.inspection.cost_us == 0);
+    }
+    if (rejection == InspectionRejection::RiskRejected) CHECK(result.inspection.cost_us == 0);
+    return result.cache_hit;
+  };
+
+  compare(disabled, safe, false, Variant::Bf16, InspectionRejection::GuardDisabled, 1, false);
+  compare(unsupported, safe, false, Variant::Bf16, InspectionRejection::UnsupportedPolicy, 1, false);
+  compare(unsupported, safe, true, Variant::Bf16, InspectionRejection::UnsupportedPolicy, 1, false);
+  CHECK(observed->scans == 0 && observed->evaluations == 0);
+  CHECK(selective.counters().hits == 0 && selective.counters().misses == 0);
+  compare(guarded, unsafe, false, Variant::Bf16, InspectionRejection::RiskRejected, 3, true);
+  CHECK(observed->scans == 1 && observed->evaluations == 1);
+  compare(expensive, safe, false, Variant::Bf16, InspectionRejection::CostRejected, 4, true);
+  compare(expensive, safe, true, Variant::Bf16, InspectionRejection::CostRejected, 3, true);
+  CHECK(!compare(disabled, safe, true, Variant::A8, InspectionRejection::None, 3, true));
+  compare(disabled, safe, false, Variant::Bf16, InspectionRejection::GuardDisabled, 1, false);
+  CHECK(compare(disabled, safe, true, Variant::A8, InspectionRejection::None, 3, true));
+  CHECK(observed->scans == 5 && observed->evaluations == 2);
+  compare(guarded, safe, false, Variant::A8, InspectionRejection::None, 4, true);
+  const auto misses = selective.counters().misses;
+  const auto invalidations = selective.counters().invalidations;
+  compare(disabled, safe, false, Variant::Bf16, InspectionRejection::GuardDisabled, 1, false);
+  CHECK(selective.counters().misses == misses && selective.counters().invalidations > invalidations);
+  CHECK(!compare(guarded, safe, false, Variant::A8, InspectionRejection::None, 4, true));
+}
+
+void cached_eligibility(nm::Backend backend) {
+  const nm::Shape shape{1, 64, 2, 32};
+  auto policy = fixture(shape, backend);
+  policy.max_abs_limit = 1.03;
+  const auto weights = nm::quantize_weights(nm::synthetic_weights(shape, 42), shape);
+  const std::vector<float> low(shape.inputs(), 1.02f), high(shape.inputs(), 1.04f);
+  auto bound = nm::InspectorFactory::bind(nm::InspectorMode::HierarchicalCached, nm::OperatorKind::Linear, backend);
+  nm::Executor executor(4, bound, true), other(4, bound);
+  const auto first = executor.adaptive(low, weights, shape, policy, backend);
+  CHECK(first.variant == nm::Variant::A8 && first.inspection.child_cache_miss);
+  CHECK(first.inspection.child_cache_bytes == sizeof(nm::EligibilityCache));
+  CHECK(first.inspection.child_invocations == 4);
+  const auto changed = executor.adaptive(high, weights, shape, policy, backend);
+  CHECK(changed.descriptor && changed.descriptor->bucket == first.descriptor->bucket);
+  CHECK(changed.cache_hit && changed.inspection.child_cache_hit && !changed.inspection.child_cache_miss);
+  CHECK(changed.inspection.child_invocations == 2 && changed.inspection.skipped_child_invocations == 2);
+  CHECK(changed.variant == nm::Variant::Bf16 && changed.fallback);
+  CHECK(other.adaptive(low, weights, shape, policy, backend).inspection.child_cache_miss);
+
+  policy.guard_enabled = false;
+  const auto disabled = executor.adaptive(low, weights, shape, policy, backend);
+  CHECK(disabled.inspection.child_cache_hit && !disabled.cache_lookup && !disabled.descriptor);
+  CHECK(disabled.inspection.child_invocations == 0 && disabled.inspection.skipped_child_invocations == 4);
+  const auto ablation = executor.adaptive(high, weights, shape, policy, backend, false, true);
+  CHECK(ablation.inspection.child_cache_hit && ablation.variant == nm::Variant::A8 && ablation.descriptor);
+
+  // Explicitly change policy facts with the same ID to exercise the full cache key.
+  policy.scale = 0;
+  const auto incompatible = executor.adaptive(low, weights, shape, policy, backend, false, true);
+  CHECK(incompatible.inspection.child_cache_miss && incompatible.inspection.child_cache_invalidated);
+  CHECK(incompatible.inspection.rejection == nm::InspectionRejection::UnsupportedPolicy);
+  CHECK(incompatible.variant == nm::Variant::Bf16 && !incompatible.plan);
+  auto bad_input = low;
+  bad_input[0] = std::numeric_limits<float>::quiet_NaN();
+  rejects([&] { executor.adaptive(bad_input, weights, shape, policy, backend); });
+  auto bad_weights = weights;
+  bad_weights.scales[0] = 0;
+  rejects([&] { executor.adaptive(low, bad_weights, shape, policy, backend); });
+
+  policy = fixture(shape, backend);
+  ++policy.id;
+  const auto next_policy = executor.adaptive(low, weights, shape, policy, backend);
+  CHECK(next_policy.inspection.child_cache_miss && next_policy.inspection.child_cache_invalidated);
+  CHECK(!next_policy.cache_hit && next_policy.variant == nm::Variant::A8);
+
+  nm::EligibilityCache slot;
+  nm::EligibilityInspector approved({nm::generated::config_hash, true});
+  nm::EligibilityInspector blocked({nm::generated::config_hash, false});
+  const nm::InspectionContext context{low, shape, policy, backend};
+  nm::InspectionTrace trace;
+  CHECK(slot.resolve(approved, context, trace) && trace.child_cache_miss);
+  trace = {};
+  CHECK(!slot.resolve(blocked, context, trace) && trace.child_cache_invalidated && !trace.child_cache_hit);
+}
+
+void selective_validates_rejected_inputs(nm::InspectorMode mode) {
+  const auto backend = nm::Backend::Scalar;
+  const nm::Shape shape{2, nm::generated::sample_size, 2, 32};
+  const auto weights = nm::quantize_weights(nm::synthetic_weights(shape, 42), shape);
+  std::vector<float> input(shape.inputs(), 10.f);
+  auto guarded = fixture(shape, backend);
+  guarded.sampled = true;
+  auto disabled = guarded;
+  disabled.id = 124;
+  disabled.guard_enabled = false;
+  auto unsupported = guarded;
+  unsupported.id = 125;
+  unsupported.config_hash ^= 1;
+  auto bad_weights = weights;
+  bad_weights.scales[0] = std::numeric_limits<float>::infinity();
+  auto binding = nm::InspectorFactory::bind(mode, nm::OperatorKind::Linear, backend);
+  nm::Executor executor(2, binding);
+  for (auto policy : {disabled, unsupported, guarded}) {
+    rejects([&] { executor.adaptive({1.f}, weights, shape, policy, backend, true); });
+    rejects([&] { executor.adaptive(input, weights, {0, shape.input, shape.output, shape.group}, policy, backend, true); });
+    rejects([&] { executor.adaptive(input, bad_weights, shape, policy, backend, true); });
+    auto nonfinite = input;
+    nonfinite[1] = std::numeric_limits<float>::quiet_NaN();  // Not sampled.
+    rejects([&] { executor.adaptive(nonfinite, weights, shape, policy, backend, true); });
+    nonfinite[1] = std::numeric_limits<float>::max();  // Finite FP32 outside the BF16 domain.
+    rejects([&] { executor.adaptive(nonfinite, weights, shape, policy, backend, true); });
+    policy.clip = std::numeric_limits<float>::quiet_NaN();
+    rejects([&] { executor.adaptive(input, weights, shape, policy, backend, true); });
+  }
 }
 
 void generated_guard_equivalence() {
@@ -471,7 +669,16 @@ int main() {
     {"hierarchical scalar decision parity at fixed timings", [] { hierarchical_decision_parity(nm::Backend::Scalar); }},
     {"hierarchical scalar plan validation and fallback", [] { cache_and_executor(nm::Backend::Scalar, nm::InspectorMode::HierarchicalEager); }},
     {"hierarchical same-bucket guard and ablation isolation", [] { same_bucket_rechecks_guard(nm::InspectorMode::HierarchicalEager); }},
-    {"hierarchical per-layer and warmup isolation and invalid inputs", hierarchical_isolation_and_invalid_input}
+    {"hierarchical per-layer and warmup isolation and invalid inputs", [] { hierarchical_isolation_and_invalid_input(); }},
+    {"selective stage counts, decisions, output parity, and cache bypass", [] { selective_dispatch(nm::Backend::Scalar); }},
+    {"cached eligibility isolation, invalidation, and fresh risk", [] { cached_eligibility(nm::Backend::Scalar); }},
+    {"selective rejections still validate all tensors", [] {
+       for (auto mode : {nm::InspectorMode::HierarchicalSelective, nm::InspectorMode::UnifiedOptimized,
+                         nm::InspectorMode::HierarchicalCached})
+         selective_validates_rejected_inputs(mode);
+     }},
+    {"selective same-bucket plans still recheck risk", [] { same_bucket_rechecks_guard(nm::InspectorMode::HierarchicalSelective); }},
+    {"selective per-layer and warmup isolation", [] { hierarchical_isolation_and_invalid_input(nm::InspectorMode::HierarchicalSelective); }}
   };
   if (nm::mlir_available()) {
     tests.push_back({"MLIR/LLVM kernels vs scalar and independent references", [] { kernels(nm::Backend::Mlir); }});
@@ -479,6 +686,8 @@ int main() {
     tests.push_back({"generated guard boundary/disabled equivalence", generated_guard_equivalence});
     tests.push_back({"hierarchical generated guard parity at fixed timings", [] { hierarchical_decision_parity(nm::Backend::Mlir); }});
     tests.push_back({"hierarchical MLIR plan validation and dispatch", [] { cache_and_executor(nm::Backend::Mlir, nm::InspectorMode::HierarchicalEager); }});
+    tests.push_back({"selective MLIR stage counts and dispatch parity", [] { selective_dispatch(nm::Backend::Mlir); }});
+    tests.push_back({"cached MLIR refreshes current risk", [] { cached_eligibility(nm::Backend::Mlir); }});
   }
   std::size_t failed = 0;
   for (const auto& test : tests) {
