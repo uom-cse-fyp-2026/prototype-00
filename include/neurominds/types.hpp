@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -115,6 +116,7 @@ struct Descriptor {
   double percentile99 = 0;       // Nearest-rank p99 of observed magnitudes.
   double outlier_fraction = 0;   // Observed fraction with magnitude >0.75*clip.
   double clipping_fraction = 0;  // Observed fraction with magnitude >clip.
+  double reconstruction_error = 0; // Relative L2 error of reconstructed inspected activations.
 
   std::size_t observed = 0;
   std::size_t bytes_read = 0;  // Observed FP32 payload only; excludes later full scans.
@@ -133,6 +135,7 @@ struct Policy {
   float scale = 1.0f / 127;  // Fixed A8 scale = clip/127; never refitted per invocation.
   double max_abs_limit = 0;
   double clipping_limit = 0;
+  double reconstruction_limit = std::numeric_limits<double>::max();
 
   // Calibration means for complete forced variants and runtime overhead, in microseconds.
   double bf16_us = 0;
@@ -183,18 +186,42 @@ struct Counters {
   std::size_t fallbacks = 0;
 };
 
+enum class InspectionRejection { None, UnsupportedPolicy, GuardDisabled, RiskRejected, CostRejected };
+
+struct InspectionTrace {
+  double root_us = 0;
+  double descriptor_us = 0;
+  double eligibility_us = 0;
+  double risk_us = 0;
+  double cost_us = 0;
+  unsigned child_invocations = 0;
+  unsigned skipped_child_invocations = 0;
+  InspectionRejection rejection = InspectionRejection::None;
+  bool profiled = false;
+  double child_cache_lookup_us = 0;
+  std::size_t inspector_bytes = 0;
+  std::size_t child_cache_bytes = 0;
+  bool child_cache_hit = false;
+  bool child_cache_miss = false;
+  bool child_cache_invalidated = false;
+};
+
 // Output plus traceable decision metadata and cost for one invocation.
 struct Invocation {
   std::vector<float> output;  // M*N FP32 values for either activation path.
-  Descriptor descriptor;
-  Plan plan;
+  std::optional<Descriptor> descriptor;
+  std::optional<Plan> plan;
+  Variant variant = Variant::Bf16;  // Actual execution, including direct BF16 without a plan.
+  InspectionTrace inspection;
 
+  bool cache_lookup = false;
   bool cache_hit = false;  // A candidate hit can still change choice or trigger fallback.
   bool fallback = false;   // Cost-only BF16 selection normally does not count as fallback.
   std::string reason;
 
   // All durations are microseconds. Components need not sum exactly to complete elapsed time.
   double inspector_us = 0;
+  double plan_lookup_us = 0;  // Plan invalidation and lookup. Plan insertion is timed in the decision.
   double validity_us = 0;  // Cache handling plus final plan checks.
   double decision_us = 0;
   double dispatch_us = 0;  // Execution residual, including output validation/cleanup.

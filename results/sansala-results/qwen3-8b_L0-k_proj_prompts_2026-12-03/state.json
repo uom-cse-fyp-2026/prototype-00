@@ -1,0 +1,27 @@
+{
+  "id": "20261203T052355806321Z-qwen-bench",
+  "task": "qwen-bench",
+  "arguments": [
+    "--prompts",
+    "--layer",
+    "0",
+    "--projection",
+    "k_proj",
+    "--results",
+    "results/qwen3-8b-prompts"
+  ],
+  "status": "succeeded",
+  "created_at_utc": "2026-12-03T05:23:55.806663+00:00",
+  "session": "nm-20261203T052355806321Z-qwen-bench",
+  "socket": "neurominds-cb6c82af7387",
+  "root": "/home/sansala/prototype-00",
+  "log": "/home/sansala/prototype-00/results/jobs/20261203T052355806321Z-qwen-bench/console.log",
+  "exit_code": 0,
+  "build_environment": {},
+  "started_at_utc": "2026-12-03T05:23:56.164453+00:00",
+  "worker_pid": 3221863,
+  "worker_start_ticks": "14632572",
+  "child_pid": 3221867,
+  "child_start_ticks": "14632584",
+  "ended_at_utc": "2026-12-03T06:19:56.657357+00:00"
+}

@@ -1,5 +1,5 @@
 #pragma once
-#include "inspector.hpp"
+#include "hierarchical_inspector.hpp"
 #include <deque>
 
 namespace nm {
@@ -26,9 +26,13 @@ class PlanCache {
 // Stateful runtime for one thread, assuming immutable calibrated policy/weight contents.
 class Executor {
  public:
-  explicit Executor(std::size_t capacity = 16);
+  explicit Executor(std::size_t capacity = 16, std::shared_ptr<const RootInspector> inspector = {},
+                    bool profile_inspector = false);
+  Executor(std::size_t capacity, const InspectorBinding& inspector, bool profile_inspector = false);
 
   // Normal path: inspect -> lookup -> decide -> update plan -> validate/execute -> report.
+  // Selective preflight can dispatch BF16 without a descriptor or plan. It still invalidates
+  // old policy entries, and performs no cache lookup/insertion or hit/miss accounting.
   // guard_disabled is an evaluation ablation, not a bypass of cost or tensor validation.
   Invocation adaptive(const std::vector<float>& input, const PackedWeights& weights,
                       const Shape& shape, const Policy& policy, Backend backend,
@@ -45,8 +49,13 @@ class Executor {
   }
 
  private:
+  std::shared_ptr<const RootInspector> inspector_;
   PlanCache cache_;
   Counters counters_;
+  bool profile_inspector_;
+  bool optimized_unified_ = false;
+  std::size_t inspector_bytes_ = 0;
+  std::unique_ptr<EligibilityCache> eligibility_cache_;
 };
 
 // Full policy validation at load/calibration, including environment identity by default.

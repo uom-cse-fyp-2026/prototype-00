@@ -21,7 +21,9 @@ CONTROL = ROOT / ".nm"
 JOBS = ROOT / "results" / "jobs"
 LATEST = CONTROL / "latest-job.json"
 SOCKET = "neurominds-" + hashlib.sha256(str(ROOT).encode()).hexdigest()[:12]
-ALLOWED = {"setup", "all", "sweep", "build", "test", "calibrate", "demo", "bench"}
+ALLOWED = {"setup", "all", "sweep", "build", "test", "calibrate", "demo", "bench",
+           "model-fetch", "qwen-setup", "qwen-bench", "qwen-generate"}
+JOB_LIMITS = ("JOBS", "LINK_JOBS", "NM_MODEL_DOWNLOAD_WORKERS")
 ACTIVE = {"starting", "running", "stopping"}
 
 
@@ -54,7 +56,8 @@ def read_state(job=None):
         if not LATEST.exists():
             return None, None
         job = json.loads(LATEST.read_text())["id"]
-    if not re.fullmatch(r"[0-9]{8}T[0-9]{12}Z-[a-z]+", job):
+    match = re.fullmatch(r"[0-9]{8}T[0-9]{12}Z-([a-z-]+)", job)
+    if not match or match[1] not in ALLOWED:
         raise ValueError("invalid job ID")
     directory = JOBS / job
     state = directory / "state.json"
@@ -112,7 +115,7 @@ def start(task, arguments, detached):
     if not shutil.which("tmux"):
         raise RuntimeError("Install tmux on the VM: sudo apt-get install tmux")
     build_environment = {}
-    for variable in ("JOBS", "LINK_JOBS"):
+    for variable in JOB_LIMITS:
         if variable in os.environ:
             if not re.fullmatch(r"[1-9][0-9]*", os.environ[variable]):
                 raise ValueError(variable + " must be a positive integer")
@@ -183,8 +186,8 @@ def worker(job):
     command = ["bash", str(ROOT / "nm"), state["task"], *state["arguments"]]
     environment = os.environ.copy()
     # A reused tmux server can retain its original environment. Apply the
-    # launcher's explicit build limits from the job record instead of relying on it.
-    for variable in ("JOBS", "LINK_JOBS"):
+    # launcher's explicit resource limits from the job record instead of relying on it.
+    for variable in JOB_LIMITS:
         if variable in state.get("build_environment", {}):
             environment[variable] = state["build_environment"][variable]
         else:
@@ -294,7 +297,7 @@ def status():
     print("Job: %s\nTask: %s\nStatus: %s\nExit status: %s\nLog: %s" %
           (state["id"], state["task"], label, state["exit_code"], state["log"]))
     if state.get("build_environment"):
-        print("Requested build limits: " + json.dumps(state["build_environment"], sort_keys=True))
+        print("Requested resource limits: " + json.dumps(state["build_environment"], sort_keys=True))
     if state.get("error"):
         print("Error: " + state["error"])
     log = directory / "console.log"
